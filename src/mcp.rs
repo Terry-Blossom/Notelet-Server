@@ -1,4 +1,5 @@
-use crate::{AppState, RemoteNote, ServerStore};
+use crate::{AppState, RemoteChatRecord, RemoteNote, ServerStore};
+use chrono::Utc;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -29,12 +30,11 @@ pub async fn handle_mcp(
     let params = body.get("params").cloned().unwrap_or(Value::Null);
 
     let id = id.expect("id is present for requests");
-    let guard = state.store_lock();
-    let resp = dispatch(method, &params, id, &guard);
+    let resp = dispatch(method, &params, id, &state);
     Ok(Json(resp).into_response())
 }
 
-fn dispatch(method: &str, params: &Value, id: Value, store: &ServerStore) -> Value {
+fn dispatch(method: &str, params: &Value, id: Value, state: &Arc<AppState>) -> Value {
     let result = match method {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -49,9 +49,15 @@ fn dispatch(method: &str, params: &Value, id: Value, store: &ServerStore) -> Val
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tools_call(params, store),
-        "resources/list" => Ok(json!({ "resources": list_resources(store) })),
-        "resources/read" => handle_resources_read(params, store),
+        "tools/call" => handle_tools_call(params, state),
+        "resources/list" => {
+            let guard = state.store_lock();
+            Ok(json!({ "resources": list_resources(&guard) }))
+        }
+        "resources/read" => {
+            let guard = state.store_lock();
+            handle_resources_read(params, &guard)
+        }
         _ => Err(json!({
             "code": -32601,
             "message": format!("Method not found: {method}"),
@@ -117,10 +123,61 @@ fn tool_definitions() -> Vec<Value> {
             "description": "ノートフォルダ一覧を取得します。",
             "inputSchema": { "type": "object", "properties": {} },
         }),
+        json!({
+            "name": "list_recent_chats",
+            "description": "同期済みのチャット履歴一覧を取得します。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "number", "description": "取得件数（既定 20）" },
+                    "kind": { "type": "string", "description": "チャット種別で絞り込む場合に指定" },
+                },
+            },
+        }),
+        json!({
+            "name": "search_chats",
+            "description": "同期済みのチャット履歴をキーワード検索します。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "検索キーワード" },
+                    "limit": { "type": "number", "description": "最大返却件数（既定 10）" },
+                },
+                "required": ["query"],
+            },
+        }),
+        json!({
+            "name": "append_note_memo",
+            "description": "指定したノートの手入力メモ（manual_notes）にテキストを追記します。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "string", "description": "ノート ID" },
+                    "memo": { "type": "string", "description": "追記するメモテキスト" },
+                },
+                "required": ["note_id", "memo"],
+            },
+        }),
+        json!({
+            "name": "update_note_tags",
+            "description": "指定したノートのタグ一覧を更新します。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note_id": { "type": "string", "description": "ノート ID" },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "設定するタグ配列"
+                    },
+                },
+                "required": ["note_id", "tags"],
+            },
+        }),
     ]
 }
 
-fn handle_tools_call(params: &Value, store: &ServerStore) -> Result<Value, Value> {
+fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Value> {
     let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let args = params
         .get("arguments")
@@ -132,7 +189,8 @@ fn handle_tools_call(params: &Value, store: &ServerStore) -> Result<Value, Value
         "list_recent_notes" => {
             let limit = clamp_limit(arg_number(&args, "limit"), 20);
             let folder = arg_folder(&args);
-            let notes = active_notes_sorted(store);
+            let store = state.store_lock();
+            let notes = active_notes_sorted(&store);
             let filtered: Vec<&Value> = notes
                 .iter()
                 .map(|(_, p)| p)
@@ -151,7 +209,8 @@ fn handle_tools_call(params: &Value, store: &ServerStore) -> Result<Value, Value
                 .to_lowercase();
             let limit = clamp_limit(arg_number(&args, "limit"), 10);
             let folder = arg_folder(&args);
-            let matches: Vec<Value> = active_notes_sorted(store)
+            let store = state.store_lock();
+            let matches: Vec<Value> = active_notes_sorted(&store)
                 .iter()
                 .map(|(_, p)| p)
                 .filter(|p| folder_matches(p, folder.as_deref()))
@@ -171,7 +230,8 @@ fn handle_tools_call(params: &Value, store: &ServerStore) -> Result<Value, Value
         }
         "get_note" => {
             let note_id = arg_note_id(&args).unwrap_or_default();
-            let Some(payload) = find_note_payload(store, &note_id) else {
+            let store = state.store_lock();
+            let Some(payload) = find_note_payload(&store, &note_id) else {
                 return Ok(json!({
                     "isError": true,
                     "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
@@ -180,8 +240,151 @@ fn handle_tools_call(params: &Value, store: &ServerStore) -> Result<Value, Value
             Ok(tool_text_result(&format_note_full(&payload)))
         }
         "list_folders" => {
-            let folders = collect_folders(store);
+            let store = state.store_lock();
+            let folders = collect_folders(&store);
             Ok(tool_text_result(&serde_json::to_string_pretty(&folders).unwrap_or_else(|_| "[]".into())))
+        }
+        "list_recent_chats" => {
+            let limit = clamp_limit(arg_number(&args, "limit"), 20);
+            let kind_filter = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let store = state.store_lock();
+            let items: Vec<Value> = active_chats_sorted(&store)
+                .into_iter()
+                .filter(|c| kind_filter.as_deref().map(|k| c.kind == k).unwrap_or(true))
+                .take(limit)
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "kind": c.kind,
+                        "updated_at": c.updated_at,
+                        "payload": c.payload,
+                    })
+                })
+                .collect();
+            Ok(tool_text_result(&serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())))
+        }
+        "search_chats" => {
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let limit = clamp_limit(arg_number(&args, "limit"), 10);
+            let store = state.store_lock();
+            let matches: Vec<Value> = active_chats_sorted(&store)
+                .into_iter()
+                .filter(|c| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let hay = format!("{} {} {}", c.id, c.kind, c.payload).to_lowercase();
+                    hay.contains(&q)
+                })
+                .take(limit)
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "kind": c.kind,
+                        "updated_at": c.updated_at,
+                        "payload": c.payload,
+                    })
+                })
+                .collect();
+            Ok(tool_text_result(&serde_json::to_string_pretty(&matches).unwrap_or_else(|_| "[]".into())))
+        }
+        "append_note_memo" => {
+            let note_id = arg_note_id(&args).unwrap_or_default();
+            let memo = args
+                .get("memo")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if memo.is_empty() {
+                return Ok(json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "memo は空にできません。" }],
+                }));
+            }
+            let updated_note = {
+                let mut store = state.store_lock();
+                let Some(existing) = store.notes.get_mut(&note_id).filter(|n| !n.deleted) else {
+                    return Ok(json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
+                    }));
+                };
+                let prev = existing
+                    .payload
+                    .get("manual_notes")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim_end();
+                let next_memo = if prev.is_empty() {
+                    memo.clone()
+                } else {
+                    format!("{prev}
+{memo}")
+                };
+                if let Some(obj) = existing.payload.as_object_mut() {
+                    obj.insert("manual_notes".to_string(), Value::String(next_memo));
+                }
+                existing.updated_at = Utc::now().to_rfc3339();
+                existing.clone()
+            };
+            if let Err(e) = state.persist_notes(&[updated_note.clone()]) {
+                return Err(json!({ "code": -32603, "message": e }));
+            }
+            Ok(tool_text_result(&format!(
+                "ノート {} のメモを更新しました。",
+                updated_note.id
+            )))
+        }
+        "update_note_tags" => {
+            let note_id = arg_note_id(&args).unwrap_or_default();
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let updated_note = {
+                let mut store = state.store_lock();
+                let Some(existing) = store.notes.get_mut(&note_id).filter(|n| !n.deleted) else {
+                    return Ok(json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
+                    }));
+                };
+                if let Some(obj) = existing.payload.as_object_mut() {
+                    obj.insert(
+                        "tags".to_string(),
+                        Value::Array(tags.iter().cloned().map(Value::String).collect()),
+                    );
+                }
+                existing.updated_at = Utc::now().to_rfc3339();
+                existing.clone()
+            };
+            if let Err(e) = state.persist_notes(&[updated_note.clone()]) {
+                return Err(json!({ "code": -32603, "message": e }));
+            }
+            Ok(tool_text_result(&format!(
+                "ノート {} のタグを更新しました: {}",
+                updated_note.id,
+                tags.join(", ")
+            )))
         }
         _ => Err(json!({
             "code": -32601,
@@ -228,6 +431,17 @@ fn tool_text_result(text: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }],
     })
+}
+
+fn active_chats_sorted(store: &ServerStore) -> Vec<RemoteChatRecord> {
+    let mut items: Vec<RemoteChatRecord> = store
+        .chats
+        .values()
+        .filter(|c| !c.deleted)
+        .cloned()
+        .collect();
+    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    items
 }
 
 fn active_notes_sorted(store: &ServerStore) -> Vec<(RemoteNote, Value)> {
@@ -733,5 +947,78 @@ mod tests {
             body["result"]["contents"][0]["mimeType"],
             "text/markdown"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_write_tools_and_chat_tools_work() {
+        let mut store = test_store_with_notes();
+        store.chats.insert(
+            "chat-1".to_string(),
+            RemoteChatRecord {
+                id: "chat-1".to_string(),
+                kind: "main".to_string(),
+                updated_at: "2025-01-03T00:00:00Z".to_string(),
+                deleted: false,
+                payload: json!({ "messages": [{ "role": "user", "text": "会議の要点" }] }),
+            },
+        );
+        let app = build_test_router(None, store);
+
+        let (st, res) = mcp_post(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "search_chats", "arguments": { "query": "要点" } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let txt = res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(txt.contains("chat-1"));
+
+        let (st, _) = mcp_post(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "append_note_memo", "arguments": { "note_id": "note-a", "memo": "追記テスト" } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = mcp_post(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "update_note_tags", "arguments": { "note_id": "note-a", "tags": ["a", "b"] } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, note_res) = mcp_post(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "get_note", "arguments": { "note_id": "note-a" } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let note_txt = note_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(note_txt.contains("追記テスト"));
+        assert!(note_txt.contains("a, b"));
     }
 }

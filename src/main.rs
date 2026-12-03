@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -10,14 +10,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fs,
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tower_http::cors::CorsLayer;
 
+mod asr;
 mod mcp;
+mod security;
+mod store;
 mod update;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,7 +61,8 @@ pub struct ServerStore {
 }
 
 pub struct AppState {
-    data_file: PathBuf,
+    db: store::SqliteStore,
+    proxy_allow_hosts: Vec<String>,
     token: Option<String>,
     store: Mutex<ServerStore>,
     pub(crate) update: update::UpdateService,
@@ -70,25 +73,24 @@ impl AppState {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn persist_notes(&self, notes: &[RemoteNote]) -> Result<(), String> {
+        self.db.upsert_notes(notes)
+    }
+
     #[cfg(test)]
     pub fn new_for_test(token: Option<String>, store: ServerStore) -> Arc<Self> {
+        let db = store::SqliteStore::open_in_memory().expect("in-memory sqlite");
+        let all_notes: Vec<RemoteNote> = store.notes.values().cloned().collect();
+        let all_chats: Vec<RemoteChatRecord> = store.chats.values().cloned().collect();
+        let _ = db.upsert_notes(&all_notes);
+        let _ = db.upsert_chats(&all_chats);
         Arc::new(Self {
-            data_file: PathBuf::from("/tmp/notelet-server-test-store.json"),
+            db,
+            proxy_allow_hosts: security::load_allow_hosts_from_env(),
             token,
             store: Mutex::new(store),
             update: update::UpdateService::from_env(),
         })
-    }
-    fn save(&self, guard: &ServerStore) -> Result<(), String> {
-        if let Some(parent) = self.data_file.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("データディレクトリ作成失敗: {e}"))?;
-        }
-        let tmp = self.data_file.with_extension("json.tmp");
-        let content = serde_json::to_string_pretty(guard)
-            .map_err(|e| format!("JSONシリアライズ失敗: {e}"))?;
-        fs::write(&tmp, content).map_err(|e| format!("一時ファイル書込失敗: {e}"))?;
-        fs::rename(&tmp, &self.data_file).map_err(|e| format!("ファイル置換失敗: {e}"))?;
-        Ok(())
     }
 
     fn check_auth(&self, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -100,7 +102,7 @@ impl AppState {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let provided = auth.strip_prefix("Bearer ").unwrap_or(auth).trim();
-        if provided == expected {
+        if security::constant_time_eq(provided, expected) {
             Ok(())
         } else {
             Err((
@@ -123,12 +125,7 @@ fn default_data_dir() -> PathBuf {
         .join("Notelet-Server")
 }
 
-fn load_store(path: &PathBuf) -> ServerStore {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return ServerStore::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
-}
+
 
 fn normalize_utc(raw: &str) -> String {
     DateTime::parse_from_rfc3339(raw.trim())
@@ -165,7 +162,7 @@ async fn sync_notes(
 ) -> Result<Json<NotesSyncResponse>, (StatusCode, Json<Value>)> {
     state.check_auth(&headers)?;
     let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let mut changed = false;
+    let mut changed_notes: Vec<RemoteNote> = Vec::new();
 
     for incoming in req.notes {
         let norm_ts = normalize_utc(&incoming.updated_at);
@@ -174,19 +171,17 @@ async fn sync_notes(
             None => true,
         };
         if replace {
-            guard.notes.insert(
-                incoming.id.clone(),
-                RemoteNote {
-                    updated_at: norm_ts,
-                    ..incoming
-                },
-            );
-            changed = true;
+            let note = RemoteNote {
+                updated_at: norm_ts,
+                ..incoming
+            };
+            guard.notes.insert(note.id.clone(), note.clone());
+            changed_notes.push(note);
         }
     }
 
-    if changed {
-        state.save(&guard).map_err(|e| {
+    if !changed_notes.is_empty() {
+        state.db.upsert_notes(&changed_notes).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": e })),
@@ -271,8 +266,8 @@ async fn sync_chats(
         }
     }
 
-    if changed {
-        state.save(&guard).map_err(|e| {
+    if !changed_notes.is_empty() {
+        state.db.upsert_notes(&changed_notes).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": e })),
@@ -291,6 +286,7 @@ async fn upsert_presence(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.check_auth(&headers)?;
     let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = state.db.upsert_presence(&presence);
     guard.presences.insert(presence.note_id.clone(), presence);
     Ok(Json(json!({ "ok": true })))
 }
@@ -311,6 +307,7 @@ async fn delete_presence(
     if let Some(cur) = guard.presences.get(&q.note_id) {
         if cur.device_id == q.device_id {
             guard.presences.remove(&q.note_id);
+            let _ = state.db.delete_presence(&q.note_id);
         }
     }
     Ok(Json(json!({ "ok": true })))
@@ -341,8 +338,22 @@ async fn offload_process(
     Json(req): Json<OffloadProcessRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.check_auth(&headers)?;
-    let client = reqwest::Client::new();
-    let mut builder = client.post(req.endpoint.trim()).json(&req.body);
+    let target_url = security::validate_proxy_url(&req.endpoint, &state.proxy_allow_hosts).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("HTTP client error: {e}") })),
+            )
+        })?;
+    let mut builder = client.post(target_url).json(&req.body);
     if !req.api_key.trim().is_empty() {
         builder = builder.bearer_auth(req.api_key.trim());
     }
@@ -366,12 +377,22 @@ async fn offload_process(
 #[tokio::main]
 async fn main() {
     let data_dir = default_data_dir();
-    let data_file = data_dir.join("notelet-server-store.json");
-    let store = load_store(&data_file);
+    let legacy_json = data_dir.join("notelet-server-store.json");
+    let db_path = data_dir.join("notelet-server.db");
+    let db = store::SqliteStore::open(&db_path).expect("failed to open SQLite store");
+    match db.migrate_from_json_if_needed(&legacy_json) {
+        Ok(true) => println!("Migrated legacy JSON store to SQLite: {}", db_path.display()),
+        Ok(false) => {}
+        Err(e) => eprintln!("Warning: legacy JSON migration skipped: {e}"),
+    }
+    let store = db.load_snapshot().unwrap_or_default();
     let token = std::env::var("NOTELET_SERVER_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if token.is_none() {
+        eprintln!("WARNING: NOTELET_SERVER_TOKEN is not set; API and MCP endpoints are unauthenticated.");
+    }
 
     let port: u16 = std::env::var("NOTELET_SERVER_PORT")
         .ok()
@@ -383,7 +404,8 @@ async fn main() {
         .expect("Invalid bind address");
 
     let state = Arc::new(AppState {
-        data_file: data_file.clone(),
+        db,
+        proxy_allow_hosts: security::load_allow_hosts_from_env(),
         token,
         store: Mutex::new(store),
         update: update::UpdateService::from_env(),
@@ -401,13 +423,15 @@ async fn main() {
                 .delete(delete_presence),
         )
         .route("/api/process/proxy", post(offload_process))
+        .route("/api/asr/transcribe", post(asr::transcribe_local_whisper))
         .route("/api/update/check", get(update::update_check))
         .route("/mcp", post(mcp::handle_mcp))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
     println!("Notelet-Server listening on http://{addr}");
-    println!("Data store: {}", data_file.display());
+    println!("Data store (SQLite): {}", db_path.display());
     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
         axum::serve(listener, app).await.expect("server failed");
     } else {
@@ -420,6 +444,8 @@ async fn main() {
 pub fn build_test_router(token: Option<&str>, store: ServerStore) -> Router {
     let state = AppState::new_for_test(token.map(str::to_string), store);
     Router::new()
+        .route("/api/process/proxy", post(offload_process))
+        .route("/api/asr/transcribe", post(asr::transcribe_local_whisper))
         .route("/mcp", post(mcp::handle_mcp))
         .with_state(state)
 }
@@ -460,5 +486,54 @@ pub fn test_store_with_notes() -> ServerStore {
     ServerStore {
         notes,
         ..ServerStore::default()
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn proxy_blocks_ssrf_to_metadata_ip() {
+        let app = build_test_router(Some("tok"), ServerStore::default());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/process/proxy")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer tok")
+            .body(Body::from(
+                json!({
+                    "endpoint": "http://169.254.169.254/latest/meta-data/",
+                    "body": {}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn asr_transcribe_requires_auth_and_validates_empty_audio() {
+        let app = build_test_router(Some("tok"), ServerStore::default());
+        let unauth = Request::builder()
+            .method("POST")
+            .uri("/api/asr/transcribe")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "audio_base64": "" }).to_string()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(unauth).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        let empty = Request::builder()
+            .method("POST")
+            .uri("/api/asr/transcribe")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer tok")
+            .body(Body::from(json!({ "audio_base64": "" }).to_string()))
+            .unwrap();
+        assert_eq!(app.oneshot(empty).await.unwrap().status(), StatusCode::BAD_REQUEST);
     }
 }

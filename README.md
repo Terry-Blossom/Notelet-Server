@@ -3,7 +3,7 @@
 Tailscale 経由で Notelet（Windows / Android クライアント）とノート・チャット・録音中ステータスを同期し、必要に応じて重い処理を Windows 本体サーバー側へオフロードするためのコンパニオンサーバーです。
 
 ## 特徴
-- **外部データベース不要**: クラウド DB（D1 等）を使わず、Windows PC 内のローカル JSON ストア（`%LOCALAPPDATA%\Notelet-Server\notelet-server-store.json`）に保存します。
+- **外部データベース不要**: クラウド DB（D1 等）を使わず、Windows PC 内の SQLite（`%LOCALAPPDATA%\Notelet-Server\notelet-server.db`）に保存します（旧 JSON ストアからの自動移行対応）。
 - **Tailscale 完結**: Tailscale のプライベート IP（例: `http://100.x.y.z:8765`）または MagicDNS 名（例: `http://my-pc.tailnet.ts.net:8765`）で安全に接続できます。
 - **双方向同期**: ノート、削除情報、メインチャット履歴、ポップアップチャット、録音中プレゼンスに対応。
 
@@ -21,6 +21,8 @@ $env:NOTELET_SERVER_TOKEN = "your-secret-token"
 - `NOTELET_SERVER_BIND`: バインドアドレス（既定: `0.0.0.0`）
 - `NOTELET_SERVER_TOKEN`: Bearer 認証トークン（未設定時はトークンなしでアクセス可能）
 - `NOTELET_SERVER_DATA_DIR`: データ保存先ディレクトリ
+- `NOTELET_SERVER_WHISPER_URL`: ローカル Whisper サーバー URL（既定: `http://127.0.0.1:8178/inference`）
+- `NOTELET_SERVER_PROXY_ALLOW_HOSTS`: `/api/process/proxy` の許可ホスト（カンマ区切り、SSRF 対策）
 
 ## Notelet アプリ側の設定
 1. Notelet の **設定 ＞ 同期** を開く
