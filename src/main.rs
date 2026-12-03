@@ -246,7 +246,7 @@ async fn sync_chats(
 ) -> Result<Json<ChatsSyncResponse>, (StatusCode, Json<Value>)> {
     state.check_auth(&headers)?;
     let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let mut changed = false;
+    let mut changed_chats: Vec<RemoteChatRecord> = Vec::new();
 
     for incoming in req.chats {
         let norm_ts = normalize_utc(&incoming.updated_at);
@@ -255,19 +255,17 @@ async fn sync_chats(
             None => true,
         };
         if replace {
-            guard.chats.insert(
-                incoming.id.clone(),
-                RemoteChatRecord {
-                    updated_at: norm_ts,
-                    ..incoming
-                },
-            );
-            changed = true;
+            let chat = RemoteChatRecord {
+                updated_at: norm_ts,
+                ..incoming
+            };
+            guard.chats.insert(chat.id.clone(), chat.clone());
+            changed_chats.push(chat);
         }
     }
 
-    if !changed_notes.is_empty() {
-        state.db.upsert_notes(&changed_notes).map_err(|e| {
+    if !changed_chats.is_empty() {
+        state.db.upsert_chats(&changed_chats).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": e })),
