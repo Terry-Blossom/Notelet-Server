@@ -17,6 +17,9 @@ use std::{
 };
 use tower_http::cors::CorsLayer;
 
+mod mcp;
+mod update;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteNote {
     pub id: String,
@@ -49,19 +52,33 @@ pub struct PresenceInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct ServerStore {
+pub struct ServerStore {
     notes: BTreeMap<String, RemoteNote>,
     chats: BTreeMap<String, RemoteChatRecord>,
     presences: BTreeMap<String, PresenceInfo>,
 }
 
-struct AppState {
+pub struct AppState {
     data_file: PathBuf,
     token: Option<String>,
     store: Mutex<ServerStore>,
+    pub(crate) update: update::UpdateService,
 }
 
 impl AppState {
+    pub(crate) fn store_lock(&self) -> std::sync::MutexGuard<'_, ServerStore> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(token: Option<String>, store: ServerStore) -> Arc<Self> {
+        Arc::new(Self {
+            data_file: PathBuf::from("/tmp/notelet-server-test-store.json"),
+            token,
+            store: Mutex::new(store),
+            update: update::UpdateService::from_env(),
+        })
+    }
     fn save(&self, guard: &ServerStore) -> Result<(), String> {
         if let Some(parent) = self.data_file.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("データディレクトリ作成失敗: {e}"))?;
@@ -369,6 +386,7 @@ async fn main() {
         data_file: data_file.clone(),
         token,
         store: Mutex::new(store),
+        update: update::UpdateService::from_env(),
     });
 
     let app = Router::new()
@@ -383,6 +401,8 @@ async fn main() {
                 .delete(delete_presence),
         )
         .route("/api/process/proxy", post(offload_process))
+        .route("/api/update/check", get(update::update_check))
+        .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -393,5 +413,52 @@ async fn main() {
     } else {
         eprintln!("Failed to bind {addr}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+pub fn build_test_router(token: Option<&str>, store: ServerStore) -> Router {
+    let state = AppState::new_for_test(token.map(str::to_string), store);
+    Router::new()
+        .route("/mcp", post(mcp::handle_mcp))
+        .with_state(state)
+}
+
+#[cfg(test)]
+pub fn test_store_with_notes() -> ServerStore {
+    let mut notes = BTreeMap::new();
+    notes.insert(
+        "note-a".to_string(),
+        RemoteNote {
+            id: "note-a".to_string(),
+            updated_at: "2025-01-02T00:00:00Z".to_string(),
+            deleted: false,
+            device_id: "dev".to_string(),
+            payload: json!({
+                "id": "note-a",
+                "title": "ミーティング",
+                "created_at": "2025-01-02T00:00:00Z",
+                "folder_id": "work",
+                "folder_name": "仕事",
+                "summary": "キーワード要約",
+                "tags": ["sync"],
+                "participants": ["Alice"],
+                "segments": [{ "speaker": "Alice", "text": "hello" }],
+            }),
+        },
+    );
+    notes.insert(
+        "note-deleted".to_string(),
+        RemoteNote {
+            id: "note-deleted".to_string(),
+            updated_at: "2025-01-01T00:00:00Z".to_string(),
+            deleted: true,
+            device_id: "dev".to_string(),
+            payload: json!({ "id": "note-deleted", "title": "削除済み" }),
+        },
+    );
+    ServerStore {
+        notes,
+        ..ServerStore::default()
     }
 }
