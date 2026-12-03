@@ -18,6 +18,7 @@ use std::{
 use tower_http::cors::CorsLayer;
 
 mod mcp;
+mod update;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteNote {
@@ -61,6 +62,7 @@ pub struct AppState {
     data_file: PathBuf,
     token: Option<String>,
     store: Mutex<ServerStore>,
+    pub(crate) update: update::UpdateService,
 }
 
 impl AppState {
@@ -74,6 +76,7 @@ impl AppState {
             data_file: PathBuf::from("/tmp/notelet-server-test-store.json"),
             token,
             store: Mutex::new(store),
+            update: update::UpdateService::from_env(),
         })
     }
     fn save(&self, guard: &ServerStore) -> Result<(), String> {
@@ -383,6 +386,7 @@ async fn main() {
         data_file: data_file.clone(),
         token,
         store: Mutex::new(store),
+        update: update::UpdateService::from_env(),
     });
 
     let app = Router::new()
@@ -397,6 +401,7 @@ async fn main() {
                 .delete(delete_presence),
         )
         .route("/api/process/proxy", post(offload_process))
+        .route("/api/update/check", get(update::update_check))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .with_state(state);
