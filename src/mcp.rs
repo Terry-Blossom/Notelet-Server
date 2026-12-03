@@ -831,7 +831,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let tools = body["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 8);
         let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"list_recent_notes"));
         assert!(names.contains(&"search_notes"));
