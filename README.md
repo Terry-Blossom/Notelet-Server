@@ -26,3 +26,33 @@ $env:NOTELET_SERVER_TOKEN = "your-secret-token"
 1. Notelet の **設定 ＞ 同期** を開く
 2. **Notelet-Server (Tailscale)** を選択
 3. サーバー URL に `http://<TailscaleのIPまたはMagicDNS>:8765` を入力して接続テスト・保存
+
+## MCP（HTTP JSON-RPC）
+
+Tailscale 上で同期済みノートを、MCP 対応クライアント（Cursor など）から参照・検索できます。
+
+- **エンドポイント**: `POST /mcp`（MCP Streamable HTTP / JSON-RPC 2.0）
+- **認証**: `NOTELET_SERVER_TOKEN` を設定している場合は `Authorization: Bearer <token>` が必要
+- **Notification**（`id` なし）: `202 Accepted`（空ボディ）
+- **Request**（`id` あり）: `jsonrpc: "2.0"` 形式のレスポンス
+
+対応メソッドは Notelet 本体の `mcp-server/index.mjs` と同様です（`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`）。削除済みノート（`deleted: true`）はツール・リソースの結果から除外されます。
+
+### Cursor への接続例（`mcp.json`）
+
+リモートの Streamable HTTP として URL を指定します（Tailscale のホスト名を使用）。
+
+```json
+{
+  "mcpServers": {
+    "notelet-server": {
+      "url": "http://my-pc.tailnet.ts.net:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer your-secret-token"
+      }
+    }
+  }
+}
+```
+
+`NOTELET_SERVER_TOKEN` を未設定にしている場合は `headers` を省略できます。
