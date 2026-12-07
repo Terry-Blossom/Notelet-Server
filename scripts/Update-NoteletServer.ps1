@@ -3,7 +3,7 @@
   GitHub Releases から Notelet-Server (Windows x64) を取得して更新します。
 
 .DESCRIPTION
-  1. 稼働中サーバーの /health または /api/update/check で現在バージョンを確認
+  1. 稼働中サーバーの /health で現在バージョンを確認
   2. GitHub の最新リリースと比較
   3. 新しい場合は exe をダウンロードし、.new に保存後に入れ替え
 
@@ -37,6 +37,10 @@ param(
 $ErrorActionPreference = "Stop"
 $assetName = "Notelet-Server_windows_x64.exe"
 
+if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Repo -match '\.\.') {
+    throw "Invalid repository format: $Repo"
+}
+
 function Compare-SemVer {
     param([string] $Left, [string] $Right)
     $l = ($Left.TrimStart("v") -split "\.") | ForEach-Object { [int]$_ }
@@ -52,10 +56,8 @@ function Compare-SemVer {
 }
 
 function Get-CurrentVersionFromServer {
-    param([string] $BaseUrl, [string] $Token)
-    $headers = @{}
-    if ($Token) { $headers["Authorization"] = "Bearer $Token" }
-    $health = Invoke-RestMethod -Uri "$BaseUrl/health" -Headers $headers -Method Get
+    param([string] $BaseUrl)
+    $health = Invoke-RestMethod -Uri "$BaseUrl/health" -Method Get
     return [string]$health.version
 }
 
@@ -74,12 +76,11 @@ function Get-LatestRelease {
     }
 }
 
-$token = $env:NOTELET_SERVER_TOKEN
 $current = "0.0.0"
 if ($ServerUrl) {
     $base = $ServerUrl.TrimEnd("/")
     try {
-        $current = Get-CurrentVersionFromServer -BaseUrl $base -Token $token
+        $current = Get-CurrentVersionFromServer -BaseUrl $base
     }
     catch {
         Write-Warning "サーバーからバージョンを取得できませんでした: $_"
@@ -93,6 +94,16 @@ Write-Host "Latest:  $($latest.Version) ($($latest.ReleaseUrl))"
 if (-not $Force -and (Compare-SemVer $latest.Version $current) -le 0) {
     Write-Host "Already up to date."
     exit 0
+}
+
+$dlUri = [System.Uri]$latest.DownloadUrl
+$allowedDownloadHosts = @(
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com"
+)
+if ($dlUri.Scheme -ne "https" -or ($allowedDownloadHosts -notcontains $dlUri.Host.ToLowerInvariant())) {
+    throw "Blocked untrusted download URL: $($latest.DownloadUrl)"
 }
 
 $installDir = Split-Path -Parent $InstallPath

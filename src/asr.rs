@@ -12,6 +12,7 @@ use std::time::Duration;
 
 const DEFAULT_WHISPER_URL: &str = "http://127.0.0.1:8178/inference";
 const MAX_AUDIO_BYTES: usize = 50 * 1024 * 1024;
+const ALLOWED_RESPONSE_FORMATS: &[&str] = &["json", "text", "srt", "verbose_json", "vtt"];
 
 #[derive(Deserialize)]
 pub struct LocalAsrTranscribeRequest {
@@ -42,6 +43,14 @@ pub async fn transcribe_local_whisper(
     Json(req): Json<LocalAsrTranscribeRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.check_auth(&headers)?;
+
+    let response_format = req.response_format.trim();
+    if !ALLOWED_RESPONSE_FORMATS.contains(&response_format) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Unsupported response_format" })),
+        ));
+    }
 
     let audio_bytes = B64.decode(req.audio_base64.trim()).map_err(|e| {
         (
@@ -74,9 +83,10 @@ pub async fn transcribe_local_whisper(
         )
     })?;
 
-    let safe_name: String = req
+    let mut safe_name: String = req
         .file_name
         .chars()
+        .take(128)
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
                 c
@@ -85,6 +95,11 @@ pub async fn transcribe_local_whisper(
             }
         })
         .collect();
+    while safe_name.contains("..") {
+        safe_name = safe_name.replace("..", "_");
+    }
+    let safe_name = safe_name.trim_start_matches('.').to_string();
+
     let mime = if req.mime_type.trim().is_empty() {
         "audio/wav"
     } else {
@@ -107,7 +122,7 @@ pub async fn transcribe_local_whisper(
 
     let mut form = reqwest::multipart::Form::new()
         .part("file", part)
-        .text("response_format", req.response_format.trim().to_string());
+        .text("response_format", response_format.to_string());
     if !req.language.trim().is_empty() {
         form = form.text("language", req.language.trim().to_string());
     }
@@ -117,6 +132,7 @@ pub async fn transcribe_local_whisper(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| {
             (
