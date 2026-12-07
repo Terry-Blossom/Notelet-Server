@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-use crate::AppState;
+use crate::{security, AppState};
 
 const DEFAULT_UPDATE_REPO: &str = "Terry-Blossom/Notelet-Server";
 const WINDOWS_ASSET: &str = "Notelet-Server_windows_x64.exe";
@@ -66,13 +66,19 @@ impl UpdateService {
             .ok()
             .map(|v| v.trim() != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
-        let repo = std::env::var("NOTELET_SERVER_UPDATE_REPO")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string());
+        let repo = match std::env::var("NOTELET_SERVER_UPDATE_REPO") {
+            Ok(raw) if !raw.trim().is_empty() => match security::validate_github_repo(&raw) {
+                Ok(valid) => valid,
+                Err(e) => {
+                    eprintln!("WARNING: Invalid NOTELET_SERVER_UPDATE_REPO ({e}); falling back to default.");
+                    DEFAULT_UPDATE_REPO.to_string()
+                }
+            },
+            _ => DEFAULT_UPDATE_REPO.to_string(),
+        };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::limited(3))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

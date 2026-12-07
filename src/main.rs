@@ -1,7 +1,8 @@
 use axum::{
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -14,7 +15,6 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tower_http::cors::CorsLayer;
 
 mod asr;
 mod mcp;
@@ -100,17 +100,36 @@ impl AppState {
         let auth = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let provided = auth.strip_prefix("Bearer ").unwrap_or(auth).trim();
-        if security::constant_time_eq(provided, expected) {
-            Ok(())
-        } else {
-            Err((
+            .unwrap_or("")
+            .trim();
+        let provided = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match provided {
+            Some(token) if security::constant_time_eq(token, expected) => Ok(()),
+            _ => Err((
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "Unauthorized: invalid or missing Bearer token" })),
-            ))
+            )),
         }
     }
+}
+
+async fn add_security_headers(req: axum::extract::Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 fn default_data_dir() -> PathBuf {
@@ -124,8 +143,6 @@ fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Notelet-Server")
 }
-
-
 
 fn normalize_utc(raw: &str) -> String {
     DateTime::parse_from_rfc3339(raw.trim())
@@ -182,9 +199,10 @@ async fn sync_notes(
 
     if !changed_notes.is_empty() {
         state.db.upsert_notes(&changed_notes).map_err(|e| {
+            eprintln!("Failed to persist synced notes: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
+                Json(json!({ "error": "Internal storage error" })),
             )
         })?;
     }
@@ -266,9 +284,10 @@ async fn sync_chats(
 
     if !changed_chats.is_empty() {
         state.db.upsert_chats(&changed_chats).map_err(|e| {
+            eprintln!("Failed to persist synced chats: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
+                Json(json!({ "error": "Internal storage error" })),
             )
         })?;
     }
@@ -342,15 +361,29 @@ async fn offload_process(
             Json(json!({ "error": e })),
         )
     })?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
+    let resolved_addrs = security::resolve_and_validate_proxy_addrs(&target_url)
+        .await
         .map_err(|e| {
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("HTTP client error: {e}") })),
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": e })),
             )
         })?;
+    let mut client_builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(host) = target_url.host_str() {
+        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+        if clean_host.parse::<std::net::IpAddr>().is_err() {
+            client_builder = client_builder.resolve_to_addrs(clean_host, &resolved_addrs);
+        }
+    }
+    let client = client_builder.build().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("HTTP client error: {e}") })),
+        )
+    })?;
     let mut builder = client.post(target_url).json(&req.body);
     if !req.api_key.trim().is_empty() {
         builder = builder.bearer_auth(req.api_key.trim());
@@ -389,7 +422,10 @@ async fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if token.is_none() {
-        eprintln!("WARNING: NOTELET_SERVER_TOKEN is not set; API and MCP endpoints are unauthenticated.");
+        eprintln!(
+            "WARNING: NOTELET_SERVER_TOKEN is not set; API and MCP endpoints are unauthenticated. \
+             Set NOTELET_SERVER_TOKEN or bind to 127.0.0.1 / your Tailscale IP."
+        );
     }
 
     let port: u16 = std::env::var("NOTELET_SERVER_PORT")
@@ -409,23 +445,37 @@ async fn main() {
         update: update::UpdateService::from_env(),
     });
 
-    let app = Router::new()
-        .route("/health", get(health))
+    let asr_routes = Router::new()
+        .route("/api/asr/transcribe", post(asr::transcribe_local_whisper))
+        .layer(DefaultBodyLimit::max(72 * 1024 * 1024));
+    let sync_routes = Router::new()
         .route("/api/sync/notes", post(sync_notes))
-        .route("/api/notes/:id", get(get_note))
         .route("/api/sync/chats", post(sync_chats))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
+    let proxy_mcp_routes = Router::new()
+        .route("/api/process/proxy", post(offload_process))
+        .route("/mcp", post(mcp::handle_mcp))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024));
+    let presence_routes = Router::new()
         .route(
             "/api/presence",
             get(list_presence)
                 .post(upsert_presence)
                 .delete(delete_presence),
         )
-        .route("/api/process/proxy", post(offload_process))
-        .route("/api/asr/transcribe", post(asr::transcribe_local_whisper))
+        .layer(DefaultBodyLimit::max(64 * 1024));
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/api/notes/:id", get(get_note))
         .route("/api/update/check", get(update::update_check))
-        .route("/mcp", post(mcp::handle_mcp))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(CorsLayer::permissive())
+        .merge(asr_routes)
+        .merge(sync_routes)
+        .merge(proxy_mcp_routes)
+        .merge(presence_routes)
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(middleware::from_fn(add_security_headers))
+        .layer(security::build_cors_layer())
         .with_state(state);
 
     println!("Notelet-Server listening on http://{addr}");
@@ -442,9 +492,12 @@ async fn main() {
 pub fn build_test_router(token: Option<&str>, store: ServerStore) -> Router {
     let state = AppState::new_for_test(token.map(str::to_string), store);
     Router::new()
+        .route("/health", get(health))
         .route("/api/process/proxy", post(offload_process))
         .route("/api/asr/transcribe", post(asr::transcribe_local_whisper))
         .route("/mcp", post(mcp::handle_mcp))
+        .layer(middleware::from_fn(add_security_headers))
+        .layer(security::build_cors_layer())
         .with_state(state)
 }
 
@@ -512,6 +565,61 @@ mod security_tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_ipv4_mapped_ipv6() {
+        let app = build_test_router(Some("tok"), ServerStore::default());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/process/proxy")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer tok")
+            .body(Body::from(
+                json!({
+                    "endpoint": "https://[::ffff:169.254.169.254]/latest/meta-data/",
+                    "body": {}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn auth_rejects_raw_token_without_bearer_scheme() {
+        let app = build_test_router(Some("tok"), ServerStore::default());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/asr/transcribe")
+            .header("content-type", "application/json")
+            .header("authorization", "tok")
+            .body(Body::from(json!({ "audio_base64": "" }).to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn security_headers_are_present() {
+        let app = build_test_router(None, ServerStore::default());
+        let req = Request::builder()
+            .method("GET")
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
     }
 
     #[tokio::test]
