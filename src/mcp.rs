@@ -1,5 +1,4 @@
-use crate::{AppState, RemoteChatRecord, RemoteNote, ServerStore};
-use chrono::Utc;
+use crate::{store::NoteMutationOutcome, AppState, RemoteChatRecord, RemoteNote, ServerStore};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -312,15 +311,9 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                     "content": [{ "type": "text", "text": "memo は空にできません。" }],
                 }));
             }
-            let updated_note = {
-                let mut store = state.store_lock();
-                let Some(existing) = store.notes.get_mut(&note_id).filter(|n| !n.deleted) else {
-                    return Ok(json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
-                    }));
-                };
-                let prev = existing
+            let outcome = state.mutate_active_note(&note_id, "before_update", false, |existing, next_ts| {
+                let mut updated = existing.clone();
+                let prev = updated
                     .payload
                     .get("manual_notes")
                     .and_then(|v| v.as_str())
@@ -329,22 +322,29 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                 let next_memo = if prev.is_empty() {
                     memo.clone()
                 } else {
-                    format!("{prev}
-{memo}")
+                    format!("{prev}\n{memo}")
                 };
-                if let Some(obj) = existing.payload.as_object_mut() {
+                if let Some(obj) = updated.payload.as_object_mut() {
                     obj.insert("manual_notes".to_string(), Value::String(next_memo));
                 }
-                existing.updated_at = Utc::now().to_rfc3339();
-                existing.clone()
-            };
-            if let Err(e) = state.persist_notes(&[updated_note.clone()]) {
-                return Err(json!({ "code": -32603, "message": e }));
+                updated.updated_at = next_ts;
+                updated
+            });
+            match outcome {
+                Ok(Some(NoteMutationOutcome::Accepted(stored))) => Ok(tool_text_result(&format!(
+                    "ノート {} のメモを更新しました。",
+                    stored.id
+                ))),
+                Ok(Some(NoteMutationOutcome::Conflict(conflict))) => Err(json!({
+                    "code": -32603,
+                    "message": format!("更新が競合しました: {}", conflict.reason),
+                })),
+                Ok(None) => Ok(json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
+                })),
+                Err(e) => Err(json!({ "code": -32603, "message": e })),
             }
-            Ok(tool_text_result(&format!(
-                "ノート {} のメモを更新しました。",
-                updated_note.id
-            )))
         }
         "update_note_tags" => {
             let note_id = arg_note_id(&args).unwrap_or_default();
@@ -360,31 +360,33 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                         .collect()
                 })
                 .unwrap_or_default();
-            let updated_note = {
-                let mut store = state.store_lock();
-                let Some(existing) = store.notes.get_mut(&note_id).filter(|n| !n.deleted) else {
-                    return Ok(json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
-                    }));
-                };
-                if let Some(obj) = existing.payload.as_object_mut() {
+            let outcome = state.mutate_active_note(&note_id, "before_update", false, |existing, next_ts| {
+                let mut updated = existing.clone();
+                if let Some(obj) = updated.payload.as_object_mut() {
                     obj.insert(
                         "tags".to_string(),
                         Value::Array(tags.iter().cloned().map(Value::String).collect()),
                     );
                 }
-                existing.updated_at = Utc::now().to_rfc3339();
-                existing.clone()
-            };
-            if let Err(e) = state.persist_notes(&[updated_note.clone()]) {
-                return Err(json!({ "code": -32603, "message": e }));
+                updated.updated_at = next_ts;
+                updated
+            });
+            match outcome {
+                Ok(Some(NoteMutationOutcome::Accepted(stored))) => Ok(tool_text_result(&format!(
+                    "ノート {} のタグを更新しました: {}",
+                    stored.id,
+                    tags.join(", ")
+                ))),
+                Ok(Some(NoteMutationOutcome::Conflict(conflict))) => Err(json!({
+                    "code": -32603,
+                    "message": format!("更新が競合しました: {}", conflict.reason),
+                })),
+                Ok(None) => Ok(json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
+                })),
+                Err(e) => Err(json!({ "code": -32603, "message": e })),
             }
-            Ok(tool_text_result(&format!(
-                "ノート {} のタグを更新しました: {}",
-                updated_note.id,
-                tags.join(", ")
-            )))
         }
         _ => Err(json!({
             "code": -32601,
@@ -1020,5 +1022,51 @@ mod tests {
         let note_txt = note_res["result"]["content"][0]["text"].as_str().unwrap();
         assert!(note_txt.contains("追記テスト"));
         assert!(note_txt.contains("a, b"));
+    }
+
+    #[tokio::test]
+    async fn mcp_mutations_bump_sync_seq_record_revisions_and_emit_utc_millis() {
+        let state = AppState::new_for_test(None, test_store_with_notes());
+        let initial_seq = state.db.load_snapshot().unwrap().notes["note-a"].sync_seq;
+        let app = crate::build_test_router_with_state(state.clone());
+
+        let (st, _) = mcp_post(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "append_note_memo", "arguments": { "note_id": "note-a", "memo": "メモ1" } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let after_memo = state.db.load_snapshot().unwrap().notes["note-a"].clone();
+        assert_eq!(after_memo.sync_seq, initial_seq + 1);
+        assert!(after_memo.updated_at.ends_with('Z'));
+        assert_eq!(after_memo.updated_at.len(), 24); // YYYY-MM-DDTHH:MM:SS.mmmZ
+
+        let (st, _) = mcp_post(
+            &app,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "update_note_tags", "arguments": { "note_id": "note-a", "tags": ["t1"] } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let after_tags = state.db.load_snapshot().unwrap().notes["note-a"].clone();
+        assert_eq!(after_tags.sync_seq, initial_seq + 2);
+        assert!(after_tags.updated_at.ends_with('Z'));
+        assert_eq!(after_tags.updated_at.len(), 24);
+
+        let revs = state.db.list_revisions("note-a").unwrap();
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[0].reason, "before_update");
+        assert_eq!(revs[1].reason, "before_update");
     }
 }

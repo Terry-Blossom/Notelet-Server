@@ -5,10 +5,11 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    cmp::Ordering,
     collections::BTreeMap,
     net::SocketAddr,
     path::PathBuf,
@@ -32,6 +33,8 @@ pub struct RemoteNote {
     pub device_id: String,
     #[serde(default)]
     pub payload: Value,
+    #[serde(default)]
+    pub sync_seq: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,17 +76,35 @@ impl AppState {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn persist_notes(&self, notes: &[RemoteNote]) -> Result<(), String> {
-        self.db.upsert_notes(notes)
+    pub(crate) fn mutate_active_note<F>(
+        &self,
+        note_id: &str,
+        reason: &str,
+        force_allow_clear: bool,
+        mutator: F,
+    ) -> Result<Option<store::NoteMutationOutcome>, String>
+    where
+        F: FnOnce(&RemoteNote, String) -> RemoteNote,
+    {
+        let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = self
+            .db
+            .mutate_active_note(note_id, reason, force_allow_clear, mutator)?;
+        if let Some(store::NoteMutationOutcome::Accepted(ref stored)) = outcome {
+            guard.notes.insert(stored.id.clone(), stored.clone());
+        }
+        Ok(outcome)
     }
 
     #[cfg(test)]
-    pub fn new_for_test(token: Option<String>, store: ServerStore) -> Arc<Self> {
+    pub fn new_for_test(token: Option<String>, mut store: ServerStore) -> Arc<Self> {
         let db = store::SqliteStore::open_in_memory().expect("in-memory sqlite");
         let all_notes: Vec<RemoteNote> = store.notes.values().cloned().collect();
         let all_chats: Vec<RemoteChatRecord> = store.chats.values().cloned().collect();
-        let _ = db.upsert_notes(&all_notes);
+        db.seed_notes_for_test(&all_notes).expect("seed notes");
         let _ = db.upsert_chats(&all_chats);
+        let loaded = db.load_snapshot().expect("load seeded snapshot");
+        store.notes = loaded.notes;
         Arc::new(Self {
             db,
             proxy_allow_hosts: security::load_allow_hosts_from_env(),
@@ -127,10 +148,27 @@ fn default_data_dir() -> PathBuf {
 
 
 
-fn normalize_utc(raw: &str) -> String {
+pub(crate) fn format_utc_millis(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub(crate) fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw.trim())
-        .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
-        .unwrap_or_else(|_| raw.trim().to_string())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+pub(crate) fn normalize_utc(raw: &str) -> String {
+    parse_rfc3339_utc(raw)
+        .map(format_utc_millis)
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
+pub(crate) fn compare_timestamps(a: &str, b: &str) -> Ordering {
+    match (parse_rfc3339_utc(a), parse_rfc3339_utc(b)) {
+        (Some(da), Some(db)) => da.cmp(&db),
+        _ => a.trim().cmp(b.trim()),
+    }
 }
 
 async fn health() -> impl IntoResponse {
@@ -147,12 +185,19 @@ struct NotesSyncRequest {
     notes: Vec<RemoteNote>,
     #[serde(default)]
     cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Serialize)]
 struct NotesSyncResponse {
     notes: Vec<RemoteNote>,
     cursor: Option<String>,
+    accepted: Vec<String>,
+    conflicts: Vec<store::NoteConflict>,
+    failed: Vec<store::NoteFailure>,
+    has_more: bool,
+    protocol_version: u32,
 }
 
 async fn sync_notes(
@@ -161,61 +206,150 @@ async fn sync_notes(
     Json(req): Json<NotesSyncRequest>,
 ) -> Result<Json<NotesSyncResponse>, (StatusCode, Json<Value>)> {
     state.check_auth(&headers)?;
+    let limit = req.limit.unwrap_or(500).clamp(1, 500);
     let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let mut changed_notes: Vec<RemoteNote> = Vec::new();
 
-    for incoming in req.notes {
-        let norm_ts = normalize_utc(&incoming.updated_at);
-        let replace = match guard.notes.get(&incoming.id) {
-            Some(existing) => norm_ts > normalize_utc(&existing.updated_at),
-            None => true,
-        };
-        if replace {
-            let note = RemoteNote {
-                updated_at: norm_ts,
-                ..incoming
-            };
-            guard.notes.insert(note.id.clone(), note.clone());
-            changed_notes.push(note);
-        }
+    let batch = state.db.apply_sync_notes(&req.notes).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+
+    for note in &batch.mutated {
+        guard.notes.insert(note.id.clone(), note.clone());
     }
 
-    if !changed_notes.is_empty() {
-        state.db.upsert_notes(&changed_notes).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
-            )
-        })?;
-    }
+    let max_sync_seq = state.db.max_sync_seq().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
 
-    let mut all: Vec<RemoteNote> = guard.notes.values().cloned().collect();
-    all.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)));
-
-    let filtered: Vec<RemoteNote> = match req.cursor.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        Some(raw) => {
-            if let Some((ts, last_id)) = raw.split_once('|') {
-                let norm_ts = normalize_utc(ts);
-                all.into_iter()
-                    .filter(|n| n.updated_at > norm_ts || (n.updated_at == norm_ts && n.id.as_str() > last_id))
-                    .collect()
-            } else {
-                let norm_ts = normalize_utc(raw);
-                all.into_iter().filter(|n| n.updated_at > norm_ts).collect()
+    let all: Vec<RemoteNote> = guard.notes.values().cloned().collect();
+    let mut filtered: Vec<RemoteNote> =
+        match req.cursor.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            Some(raw) if raw.starts_with("seq:") => {
+                let last_seq = raw
+                    .strip_prefix("seq:")
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .map(|n| n.max(0))
+                    .unwrap_or(0);
+                all.into_iter().filter(|n| n.sync_seq > last_seq).collect()
             }
-        }
-        None => all,
-    };
+            Some(raw) => {
+                if let Some((ts, last_id)) = raw.split_once('|') {
+                    all.into_iter()
+                        .filter(|n| match compare_timestamps(&n.updated_at, ts) {
+                            Ordering::Greater => true,
+                            Ordering::Equal => n.id.as_str() > last_id,
+                            Ordering::Less => false,
+                        })
+                        .collect()
+                } else {
+                    all.into_iter()
+                        .filter(|n| compare_timestamps(&n.updated_at, raw) == Ordering::Greater)
+                        .collect()
+                }
+            }
+            None => all.into_iter().filter(|n| n.sync_seq > 0).collect(),
+        };
+
+    filtered.sort_by(|a, b| a.sync_seq.cmp(&b.sync_seq).then_with(|| a.id.cmp(&b.id)));
+    let has_more = filtered.len() > limit;
+    if has_more {
+        filtered.truncate(limit);
+    }
 
     let new_cursor = filtered
         .last()
-        .map(|n| format!("{}|{}", n.updated_at, n.id))
-        .or(req.cursor);
+        .map(|n| format!("seq:{}", n.sync_seq))
+        .or_else(|| Some(format!("seq:{max_sync_seq}")));
 
     Ok(Json(NotesSyncResponse {
         notes: filtered,
         cursor: new_cursor,
+        accepted: batch.accepted,
+        conflicts: batch.conflicts,
+        failed: batch.failed,
+        has_more,
+        protocol_version: 2,
     }))
+}
+
+async fn sync_manifest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<store::ManifestResponse>, (StatusCode, Json<Value>)> {
+    state.check_auth(&headers)?;
+    let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let max_sync_seq = state.db.max_sync_seq().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    let mut items: Vec<store::ManifestItem> = guard
+        .notes
+        .values()
+        .map(|n| store::ManifestItem {
+            id: n.id.clone(),
+            updated_at: n.updated_at.clone(),
+            deleted: n.deleted,
+            sync_seq: n.sync_seq,
+            seg_cnt: store::segment_count(&n.payload),
+        })
+        .collect();
+    items.sort_by(|a, b| a.sync_seq.cmp(&b.sync_seq).then_with(|| a.id.cmp(&b.id)));
+    Ok(Json(store::ManifestResponse {
+        max_sync_seq,
+        items,
+    }))
+}
+
+async fn list_note_revisions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    state.check_auth(&headers)?;
+    let revisions = state.db.list_revisions(&id).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(json!({
+        "note_id": id,
+        "revisions": revisions,
+    })))
+}
+
+async fn restore_note_revision(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((id, rev_id)): AxumPath<(String, i64)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    state.check_auth(&headers)?;
+    let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let restored = state.db.restore_revision(&id, rev_id).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    let Some(note) = restored else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Revision not found: {id}#{rev_id}") })),
+        ));
+    };
+    guard.notes.insert(note.id.clone(), note.clone());
+    Ok(Json(json!({
+        "ok": true,
+        "note": note,
+    })))
 }
 
 async fn get_note(
@@ -412,7 +546,13 @@ async fn main() {
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/sync/notes", post(sync_notes))
+        .route("/api/sync/manifest", get(sync_manifest))
         .route("/api/notes/:id", get(get_note))
+        .route("/api/notes/:id/revisions", get(list_note_revisions))
+        .route(
+            "/api/notes/:id/revisions/:rev_id/restore",
+            post(restore_note_revision),
+        )
         .route("/api/sync/chats", post(sync_chats))
         .route(
             "/api/presence",
@@ -439,13 +579,27 @@ async fn main() {
 }
 
 #[cfg(test)]
-pub fn build_test_router(token: Option<&str>, store: ServerStore) -> Router {
-    let state = AppState::new_for_test(token.map(str::to_string), store);
+pub fn build_test_router_with_state(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/health", get(health))
+        .route("/api/sync/notes", post(sync_notes))
+        .route("/api/sync/manifest", get(sync_manifest))
+        .route("/api/notes/:id", get(get_note))
+        .route("/api/notes/:id/revisions", get(list_note_revisions))
+        .route(
+            "/api/notes/:id/revisions/:rev_id/restore",
+            post(restore_note_revision),
+        )
         .route("/api/process/proxy", post(offload_process))
         .route("/api/asr/transcribe", post(asr::transcribe_local_whisper))
         .route("/mcp", post(mcp::handle_mcp))
         .with_state(state)
+}
+
+#[cfg(test)]
+pub fn build_test_router(token: Option<&str>, store: ServerStore) -> Router {
+    let state = AppState::new_for_test(token.map(str::to_string), store);
+    build_test_router_with_state(state)
 }
 
 #[cfg(test)]
@@ -469,6 +623,7 @@ pub fn test_store_with_notes() -> ServerStore {
                 "participants": ["Alice"],
                 "segments": [{ "speaker": "Alice", "text": "hello" }],
             }),
+            sync_seq: 0,
         },
     );
     notes.insert(
@@ -479,6 +634,7 @@ pub fn test_store_with_notes() -> ServerStore {
             deleted: true,
             device_id: "dev".to_string(),
             payload: json!({ "id": "note-deleted", "title": "削除済み" }),
+            sync_seq: 0,
         },
     );
     ServerStore {
@@ -533,5 +689,463 @@ mod security_tests {
             .body(Body::from(json!({ "audio_base64": "" }).to_string()))
             .unwrap();
         assert_eq!(app.oneshot(empty).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn json_request(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let req = match body {
+            Some(b) => req
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn health_reports_v030() {
+        let app = build_test_router(Some("tok"), ServerStore::default());
+        let (status, body) = json_request(&app, "GET", "/health", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["version"], "0.3.0");
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_empty_segments_overwrite_and_accepts_explicit_clear() {
+        let state = AppState::new_for_test(Some("tok".to_string()), test_store_with_notes());
+        let app = build_test_router_with_state(state.clone());
+
+        let (status, res) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({
+                "notes": [{
+                    "id": "note-a",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "deleted": false,
+                    "device_id": "android",
+                    "payload": {
+                        "id": "note-a",
+                        "title": "上書き試行",
+                        "segments": []
+                    }
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(res["protocol_version"], 2);
+        assert_eq!(res["accepted"], json!([]));
+        assert_eq!(res["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(res["conflicts"][0]["id"], "note-a");
+        assert_eq!(res["conflicts"][0]["reason"], "empty_segments_overwrite");
+        assert_eq!(res["conflicts"][0]["note"]["payload"]["segments"].as_array().unwrap().len(), 1);
+
+        let snap = state.db.load_snapshot().unwrap();
+        assert_eq!(store::segment_count(&snap.notes["note-a"].payload), 1);
+        assert_eq!(state.db.list_revisions("note-a").unwrap().len(), 0);
+
+        // Explicit allow_clear_segments: true succeeds and control flag is stripped.
+        let (status, res) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({
+                "notes": [{
+                    "id": "note-a",
+                    "updated_at": "2026-01-01T00:00:01.000Z",
+                    "deleted": false,
+                    "device_id": "pc",
+                    "payload": {
+                        "id": "note-a",
+                        "title": "明示クリア",
+                        "segments": [],
+                        "allow_clear_segments": true
+                    }
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(res["accepted"], json!(["note-a"]));
+        assert_eq!(res["conflicts"], json!([]));
+
+        let snap = state.db.load_snapshot().unwrap();
+        assert_eq!(store::segment_count(&snap.notes["note-a"].payload), 0);
+        assert!(snap.notes["note-a"].payload.get("allow_clear_segments").is_none());
+        let revs = state.db.list_revisions("note-a").unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].reason, "before_update");
+        assert_eq!(revs[0].seg_cnt, 1);
+    }
+
+    #[tokio::test]
+    async fn sync_stale_conflict_and_idempotent_accept() {
+        let state = AppState::new_for_test(Some("tok".to_string()), test_store_with_notes());
+        let app = build_test_router_with_state(state.clone());
+        let initial_seq = state.db.load_snapshot().unwrap().notes["note-a"].sync_seq;
+
+        // Stale timestamp -> conflict, DB untouched
+        let (status, res) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({
+                "notes": [{
+                    "id": "note-a",
+                    "updated_at": "2025-01-01T23:59:59.999Z",
+                    "deleted": false,
+                    "device_id": "old",
+                    "payload": { "id": "note-a", "title": "古い版", "segments": [{ "text": "old" }] }
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(res["accepted"], json!([]));
+        assert_eq!(res["conflicts"][0]["reason"], "stale_timestamp");
+        assert_eq!(res["conflicts"][0]["note"]["payload"]["title"], "ミーティング");
+        assert_eq!(state.db.load_snapshot().unwrap().notes["note-a"].sync_seq, initial_seq);
+
+        // Identical timestamp + identical payload (different RFC3339 offset) -> accepted idempotently
+        let existing_payload = state.db.load_snapshot().unwrap().notes["note-a"].payload.clone();
+        let (status, res) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({
+                "notes": [{
+                    "id": "note-a",
+                    "updated_at": "2025-01-02T09:00:00+09:00",
+                    "deleted": false,
+                    "device_id": "dev",
+                    "payload": existing_payload
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(res["accepted"], json!(["note-a"]));
+        assert_eq!(res["conflicts"], json!([]));
+        assert_eq!(state.db.load_snapshot().unwrap().notes["note-a"].sync_seq, initial_seq);
+        assert_eq!(state.db.list_revisions("note-a").unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_empty_id_goes_to_failed() {
+        let app = build_test_router(Some("tok"), ServerStore::default());
+        let (status, res) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({
+                "notes": [{
+                    "id": "  ",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "deleted": false,
+                    "device_id": "dev",
+                    "payload": {}
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(res["accepted"], json!([]));
+        assert_eq!(res["failed"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_records_before_delete_and_restore_recovers_note() {
+        let state = AppState::new_for_test(Some("tok".to_string()), test_store_with_notes());
+        let app = build_test_router_with_state(state.clone());
+
+        let (status, res) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({
+                "notes": [{
+                    "id": "note-a",
+                    "updated_at": "2026-02-01T00:00:00Z",
+                    "deleted": true,
+                    "device_id": "pc",
+                    "payload": { "id": "note-a", "title": "ミーティング" }
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(res["accepted"], json!(["note-a"]));
+        let del_seq = state.db.load_snapshot().unwrap().notes["note-a"].sync_seq;
+
+        let (status, _) = json_request(
+            &app,
+            "GET",
+            "/api/notes/note-a/revisions",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, rev_res) = json_request(
+            &app,
+            "GET",
+            "/api/notes/note-a/revisions",
+            Some("tok"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let revs = rev_res["revisions"].as_array().unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0]["reason"], "before_delete");
+        assert_eq!(revs[0]["seg_cnt"], 1);
+        let rev_id = revs[0]["rev_id"].as_i64().unwrap();
+
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/notes/note-a/revisions/{rev_id}/restore"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = json_request(
+            &app,
+            "POST",
+            "/api/notes/note-a/revisions/99999/restore",
+            Some("tok"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, restore_res) = json_request(
+            &app,
+            "POST",
+            &format!("/api/notes/note-a/revisions/{rev_id}/restore"),
+            Some("tok"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(restore_res["ok"], true);
+        let restored = &restore_res["note"];
+        assert_eq!(restored["deleted"], false);
+        assert!(restored["sync_seq"].as_i64().unwrap() > del_seq);
+        assert_eq!(restored["payload"]["segments"].as_array().unwrap().len(), 1);
+        assert!(restored["updated_at"].as_str().unwrap().ends_with('Z'));
+
+        // Prior deleted state was also archived
+        let revs_after = state.db.list_revisions("note-a").unwrap();
+        assert_eq!(revs_after.len(), 2);
+        assert_eq!(revs_after[0].reason, "before_restore");
+        assert!(revs_after[0].deleted);
+    }
+
+    #[tokio::test]
+    async fn sync_seq_pagination_and_legacy_mixed_timestamp_cursor() {
+        let mut store = ServerStore::default();
+        store.notes.insert(
+            "n1".to_string(),
+            RemoteNote {
+                id: "n1".to_string(),
+                updated_at: "2026-01-01T00:00:00.100000+00:00".to_string(),
+                deleted: false,
+                device_id: "pc".to_string(),
+                payload: json!({ "title": "1" }),
+                sync_seq: 0,
+            },
+        );
+        store.notes.insert(
+            "n2".to_string(),
+            RemoteNote {
+                id: "n2".to_string(),
+                updated_at: "2026-01-01T00:00:00.200Z".to_string(),
+                deleted: false,
+                device_id: "pc".to_string(),
+                payload: json!({ "title": "2" }),
+                sync_seq: 0,
+            },
+        );
+        store.notes.insert(
+            "n3".to_string(),
+            RemoteNote {
+                id: "n3".to_string(),
+                updated_at: "2026-01-01T00:00:00.300000+00:00".to_string(),
+                deleted: false,
+                device_id: "pc".to_string(),
+                payload: json!({ "title": "3" }),
+                sync_seq: 0,
+            },
+        );
+        let app = build_test_router(Some("tok"), store);
+
+        // Page 1 with limit=2
+        let (status, p1) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({ "notes": [], "limit": 2 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(p1["notes"].as_array().unwrap().len(), 2);
+        assert_eq!(p1["has_more"], true);
+        assert_eq!(p1["cursor"], "seq:2");
+        assert_eq!(p1["notes"][0]["id"], "n1");
+        assert_eq!(p1["notes"][1]["id"], "n2");
+
+        // Page 2 from seq:2
+        let (status, p2) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({ "notes": [], "cursor": "seq:2", "limit": 2 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(p2["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(p2["has_more"], false);
+        assert_eq!(p2["cursor"], "seq:3");
+        assert_eq!(p2["notes"][0]["id"], "n3");
+
+        // Legacy mixed timestamp cursor (+00:00 nanos vs Z millis) transitions to seq:
+        let (status, legacy) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({ "notes": [], "cursor": "2026-01-01T00:00:00.100000Z|n1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<&str> = legacy["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["n2", "n3"]);
+        assert_eq!(legacy["cursor"], "seq:3");
+        assert_eq!(legacy["has_more"], false);
+
+        // Legacy cursor ahead of everything returns empty and transitions to seq:3
+        let (status, ahead) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({ "notes": [], "cursor": "2027-01-01T00:00:00Z" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ahead["notes"], json!([]));
+        assert_eq!(ahead["cursor"], "seq:3");
+        assert_eq!(ahead["has_more"], false);
+    }
+
+    #[tokio::test]
+    async fn manifest_requires_auth_and_omits_payload() {
+        let app = build_test_router(Some("tok"), test_store_with_notes());
+        let (status, _) = json_request(&app, "GET", "/api/sync/manifest", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) =
+            json_request(&app, "GET", "/api/sync/manifest", Some("tok"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["max_sync_seq"], 2);
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].get("payload").is_none());
+        assert_eq!(items[0]["id"], "note-deleted");
+        assert_eq!(items[0]["seg_cnt"], 0);
+        assert_eq!(items[1]["id"], "note-a");
+        assert_eq!(items[1]["seg_cnt"], 1);
+    }
+
+    #[tokio::test]
+    async fn sync_legacy_subms_timestamp_is_idempotent() {
+        let mut store = ServerStore::default();
+        let payload = json!({
+            "id": "subms-1",
+            "title": "legacy",
+            "segments": [{ "text": "keep" }]
+        });
+        store.notes.insert(
+            "subms-1".to_string(),
+            RemoteNote {
+                id: "subms-1".to_string(),
+                updated_at: "2026-01-01T00:00:00.123456+00:00".to_string(),
+                deleted: false,
+                device_id: "pc".to_string(),
+                payload: payload.clone(),
+                sync_seq: 0,
+            },
+        );
+        let state = AppState::new_for_test(Some("tok".to_string()), store);
+        let app = build_test_router_with_state(state.clone());
+        let initial_seq = state.db.load_snapshot().unwrap().notes["subms-1"].sync_seq;
+
+        let (status, res) = json_request(
+            &app,
+            "POST",
+            "/api/sync/notes",
+            Some("tok"),
+            Some(json!({
+                "notes": [{
+                    "id": "subms-1",
+                    "updated_at": "2026-01-01T00:00:00.123456Z",
+                    "deleted": false,
+                    "device_id": "pc",
+                    "payload": payload
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(res["accepted"], json!(["subms-1"]));
+        assert_eq!(res["conflicts"], json!([]));
+        assert_eq!(state.db.load_snapshot().unwrap().notes["subms-1"].sync_seq, initial_seq);
+        assert_eq!(state.db.list_revisions("subms-1").unwrap().len(), 0);
     }
 }
