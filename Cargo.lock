@@ -734,7 +734,7 @@ name = "notelet-server"
 version = "0.4.1"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "dirs",
  "http-body-util",
