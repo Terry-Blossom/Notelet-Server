@@ -61,6 +61,9 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                         || (o[0] == 192 && o[1] == 168)))
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || is_forbidden_ip(IpAddr::V4(v4));
+            }
             v6.is_unspecified()
                 || v6.is_multicast()
                 || (!v6.is_loopback()
@@ -68,6 +71,48 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                         || (v6.segments()[0] & 0xfe00) == 0xfc00))
         }
     }
+}
+
+pub fn validate_resolved_ips(host: &str, ips: &[IpAddr]) -> Result<(), String> {
+    if ips.is_empty() {
+        return Err(format!("Endpoint host '{host}' did not resolve to any IP"));
+    }
+    let loopback_allowed = is_loopback_host(host);
+    for ip in ips {
+        let disallowed_loopback = !loopback_allowed && ip.is_loopback();
+        if disallowed_loopback || is_forbidden_ip(*ip) {
+            return Err(format!(
+                "Endpoint host '{host}' resolved to blocked IP: {ip}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub async fn validate_proxy_url_resolved(
+    raw_url: &str,
+    allow_hosts: &[String],
+) -> Result<Url, String> {
+    let parsed = validate_proxy_url(raw_url, allow_hosts)?;
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "Endpoint URL must include a host".to_string())?;
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(parsed);
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("Failed to resolve endpoint host '{host}': {e}"))?;
+    let ips: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
+    validate_resolved_ips(&host, &ips)?;
+    Ok(parsed)
 }
 
 pub fn validate_proxy_url(raw_url: &str, allow_hosts: &[String]) -> Result<Url, String> {
@@ -147,5 +192,48 @@ mod tests {
         assert!(validate_proxy_url("http://api.openai.com/v1/models", &allow).is_err());
         assert!(validate_proxy_url("https://evil.example.com/steal", &allow).is_err());
         assert!(validate_proxy_url("file:///etc/passwd", &allow).is_err());
+    }
+
+    #[test]
+    fn forbidden_ip_blocks_ipv4_mapped_ipv6() {
+        for addr in [
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "::ffff:172.16.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
+            "::ffff:0.0.0.0",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(is_forbidden_ip(ip), "expected {addr} to be blocked");
+        }
+        assert!(!is_forbidden_ip("::ffff:93.184.216.34".parse().unwrap()));
+        assert!(!is_forbidden_ip("127.0.0.1".parse().unwrap()));
+
+        let wildcard_allow = vec!["*.".to_string()];
+        assert!(
+            validate_proxy_url("https://[::ffff:169.254.169.254]/meta", &wildcard_allow).is_err()
+        );
+    }
+
+    #[test]
+    fn validate_resolved_ips_blocks_dns_rebinding() {
+        let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let loopback_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let loopback_v6: IpAddr = "::1".parse().unwrap();
+        let metadata_ip: IpAddr = "169.254.169.254".parse().unwrap();
+        let mapped_meta: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        let private_ip: IpAddr = "10.0.0.5".parse().unwrap();
+
+        assert!(validate_resolved_ips("api.openai.com", &[public_ip]).is_ok());
+        assert!(validate_resolved_ips("api.openai.com", &[]).is_err());
+        assert!(validate_resolved_ips("api.openai.com", &[public_ip, metadata_ip]).is_err());
+        assert!(validate_resolved_ips("api.openai.com", &[mapped_meta]).is_err());
+        assert!(validate_resolved_ips("api.openai.com", &[private_ip]).is_err());
+        assert!(validate_resolved_ips("api.openai.com", &[loopback_v4]).is_err());
+        assert!(validate_resolved_ips("api.openai.com", &[loopback_v6]).is_err());
+
+        assert!(validate_resolved_ips("localhost", &[loopback_v4, loopback_v6]).is_ok());
+        assert!(validate_resolved_ips("localhost", &[metadata_ip]).is_err());
     }
 }

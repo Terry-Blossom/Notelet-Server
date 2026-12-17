@@ -1,6 +1,6 @@
 [package]
 name = "notelet-server"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Notelet companion server for Windows over Tailscale"
 
