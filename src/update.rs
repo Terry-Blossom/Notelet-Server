@@ -55,6 +55,7 @@ struct GithubAsset {
 
 pub struct UpdateService {
     client: reqwest::Client,
+    api_base: String,
     repo: String,
     enabled: bool,
     cache: Mutex<Option<CachedLatest>>,
@@ -77,6 +78,22 @@ impl UpdateService {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             client,
+            api_base: "https://api.github.com".to_string(),
+            repo,
+            enabled,
+            cache: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(api_base: String, repo: String, enabled: bool) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            api_base,
             repo,
             enabled,
             cache: Mutex::new(None),
@@ -133,10 +150,18 @@ impl UpdateService {
             }
         }
         let url = format!(
-            "https://api.github.com/repos/{}/releases/latest",
+            "{}/repos/{}/releases/latest",
+            self.api_base.trim_end_matches('/'),
             self.repo
         );
-        let mut req = self.client.get(&url).header("accept", "application/vnd.github+json");
+        let mut req = self
+            .client
+            .get(&url)
+            .header("accept", "application/vnd.github+json")
+            .header(
+                "user-agent",
+                concat!("Notelet-Server/", env!("CARGO_PKG_VERSION")),
+            );
         if let Ok(token) = std::env::var("NOTELET_SERVER_GITHUB_TOKEN") {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
@@ -186,31 +211,84 @@ pub async fn update_check(
 }
 
 pub fn normalize_tag(raw: &str) -> String {
-    raw.trim().trim_start_matches('v').to_string()
+    raw.trim().trim_start_matches(['v', 'V']).to_string()
 }
 
-pub fn parse_version_parts(raw: &str) -> Vec<u64> {
-    normalize_tag(raw)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemVer {
+    core: Vec<u64>,
+    prerelease: Option<Vec<String>>,
+}
+
+fn parse_semver(raw: &str) -> ParsedSemVer {
+    let normalized = normalize_tag(raw);
+    let without_build = normalized.split('+').next().unwrap_or("");
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let core = core_str
         .split('.')
+        .filter(|p| !p.is_empty())
         .map(|p| p.parse::<u64>().unwrap_or(0))
-        .collect()
+        .collect();
+    let prerelease = pre_str
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split('.').map(str::to_string).collect());
+    ParsedSemVer { core, prerelease }
+}
+
+fn cmp_prerelease_ident(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+    let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
+    match (a_num, b_num) {
+        (true, true) => {
+            let av = a.parse::<u128>().unwrap_or(0);
+            let bv = b.parse::<u128>().unwrap_or(0);
+            av.cmp(&bv).then_with(|| a.cmp(b))
+        }
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => a.cmp(b),
+    }
+}
+
+fn compare_semver(left: &str, right: &str) -> std::cmp::Ordering {
+    let a = parse_semver(left);
+    let b = parse_semver(right);
+    let len = a.core.len().max(b.core.len());
+    for i in 0..len {
+        let av = *a.core.get(i).unwrap_or(&0);
+        let bv = *b.core.get(i).unwrap_or(&0);
+        match av.cmp(&bv) {
+            std::cmp::Ordering::Equal => continue,
+            non_eq => return non_eq,
+        }
+    }
+    match (&a.prerelease, &b.prerelease) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(ap), Some(bp)) => {
+            let min_len = ap.len().min(bp.len());
+            for i in 0..min_len {
+                match cmp_prerelease_ident(&ap[i], &bp[i]) {
+                    std::cmp::Ordering::Equal => continue,
+                    non_eq => return non_eq,
+                }
+            }
+            ap.len().cmp(&bp.len())
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn parse_version_parts(raw: &str) -> Vec<u64> {
+    parse_semver(raw).core
 }
 
 pub fn version_gt(candidate: &str, current: &str) -> bool {
-    let a = parse_version_parts(candidate);
-    let b = parse_version_parts(current);
-    let len = a.len().max(b.len());
-    for i in 0..len {
-        let av = *a.get(i).unwrap_or(&0);
-        let bv = *b.get(i).unwrap_or(&0);
-        if av > bv {
-            return true;
-        }
-        if av < bv {
-            return false;
-        }
-    }
-    false
+    compare_semver(candidate, current) == std::cmp::Ordering::Greater
 }
 
 #[cfg(test)]
@@ -238,6 +316,17 @@ mod tests {
         assert!(version_gt("0.2.0", "0.1.9"));
         assert!(!version_gt("0.1.0", "0.1.0"));
         assert!(!version_gt("0.1.0", "0.2.0"));
+        assert!(version_gt("0.2.0", "0.2.0-rc1"));
+        assert!(!version_gt("0.2.0-rc1", "0.2.0"));
+        assert!(version_gt("0.2.0-rc2", "0.2.0-rc1"));
+        assert!(version_gt("0.2.0-rc.10", "0.2.0-rc.2"));
+        assert!(version_gt("0.2.0-alpha.1", "0.2.0-alpha"));
+        assert!(version_gt("0.2.0-beta", "0.2.0-alpha.9"));
+        assert!(version_gt("0.2.0-rc1", "0.1.9"));
+        assert!(version_gt("0.2.0-alpha", "0.2.0-1"));
+        assert!(!version_gt("0.2.0+build.2", "0.2.0+build.1"));
+        assert_eq!(parse_version_parts("v0.2.0-rc1+meta"), vec![0, 2, 0]);
+        assert_eq!(normalize_tag("V1.2.3-rc1"), "1.2.3-rc1");
     }
 
     #[test]

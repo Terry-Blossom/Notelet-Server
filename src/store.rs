@@ -9,8 +9,12 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration as StdDuration, SystemTime};
+
+const AUTO_BACKUP_PREFIX: &str = "notelet-server-auto-";
+const AUTO_BACKUP_SUFFIX: &str = ".db";
 
 const SYNC_META_LAST_SEQ_KEY: &str = "last_sync_seq";
 const MAX_REVISIONS_PER_NOTE: usize = 20;
@@ -33,6 +37,12 @@ pub struct NoteFailure {
 pub enum NoteMutationOutcome {
     Accepted(RemoteNote),
     Conflict(NoteConflict),
+}
+
+#[derive(Debug, Clone)]
+pub enum NoteMutateError {
+    InvalidPayload(String),
+    Internal(String),
 }
 
 #[derive(Debug, Default)]
@@ -98,6 +108,20 @@ pub(crate) fn next_timestamp_after(existing_ts: Option<&str>) -> String {
         .unwrap_or_else(|| format_utc_millis(now))
 }
 
+fn parse_payload_or_warn(table: &str, id: &str, raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("WARNING: corrupted JSON payload in {table} row id={id}: {e}");
+            Value::Null
+        }
+    }
+}
+
+fn is_auto_backup_name(name: &str) -> bool {
+    name.starts_with(AUTO_BACKUP_PREFIX) && name.ends_with(AUTO_BACKUP_SUFFIX)
+}
+
 fn extract_and_strip_allow_clear(mut payload: Value) -> (Value, bool) {
     let allow_clear = payload
         .get("allow_clear_segments")
@@ -130,7 +154,8 @@ impl SqliteStore {
 
     fn init_conn(mut conn: Connection) -> Result<Self, String> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              CREATE TABLE IF NOT EXISTS notes (
                  id TEXT PRIMARY KEY,
@@ -253,7 +278,9 @@ impl SqliteStore {
                 .prepare("SELECT id, updated_at FROM notes WHERE sync_seq = 0")
                 .map_err(|e| format!("sync_seq=0行取得失敗: {e}"))?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .map_err(|e| format!("sync_seq=0行読込失敗: {e}"))?;
             for row in rows {
                 pending.push(row.map_err(|e| format!("sync_seq=0行パース失敗: {e}"))?);
@@ -281,10 +308,11 @@ impl SqliteStore {
             "SELECT id, updated_at, deleted, device_id, payload, sync_seq FROM notes WHERE id = ?1",
             params![id],
             |row| {
+                let row_id: String = row.get(0)?;
                 let payload_str: String = row.get(4)?;
-                let payload: Value = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+                let payload = parse_payload_or_warn("notes", &row_id, &payload_str);
                 Ok(RemoteNote {
-                    id: row.get(0)?,
+                    id: row_id,
                     updated_at: row.get(1)?,
                     deleted: row.get::<_, i32>(2)? != 0,
                     device_id: row.get(3)?,
@@ -431,11 +459,12 @@ impl SqliteStore {
                         ));
                     }
 
-                    let reason = forced_reason.unwrap_or(if incoming.deleted && !existing.deleted {
-                        "before_delete"
-                    } else {
-                        "before_update"
-                    });
+                    let reason =
+                        forced_reason.unwrap_or(if incoming.deleted && !existing.deleted {
+                            "before_delete"
+                        } else {
+                            "before_update"
+                        });
                     Self::archive_and_prune_revisions_in_tx(tx, &existing, reason, Utc::now())?;
                 }
             }
@@ -470,7 +499,10 @@ impl SqliteStore {
         Ok((NoteMutationOutcome::Accepted(stored), true))
     }
 
-    pub fn apply_sync_notes(&self, incoming_notes: &[RemoteNote]) -> Result<SyncBatchResult, String> {
+    pub fn apply_sync_notes(
+        &self,
+        incoming_notes: &[RemoteNote],
+    ) -> Result<SyncBatchResult, String> {
         if incoming_notes.is_empty() {
             return Ok(SyncBatchResult::default());
         }
@@ -509,20 +541,27 @@ impl SqliteStore {
         reason: &str,
         force_allow_clear: bool,
         mutator: F,
-    ) -> Result<Option<NoteMutationOutcome>, String>
+    ) -> Result<Option<NoteMutationOutcome>, NoteMutateError>
     where
-        F: FnOnce(&RemoteNote, String) -> RemoteNote,
+        F: FnOnce(&RemoteNote, String) -> Result<RemoteNote, NoteMutateError>,
     {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction().map_err(|e| format!("TX開始失敗: {e}"))?;
-        let Some(existing) = Self::load_note_in_tx(&tx, note_id)?.filter(|n| !n.deleted) else {
+        let tx = conn
+            .transaction()
+            .map_err(|e| NoteMutateError::Internal(format!("TX開始失敗: {e}")))?;
+        let Some(existing) = Self::load_note_in_tx(&tx, note_id)
+            .map_err(NoteMutateError::Internal)?
+            .filter(|n| !n.deleted)
+        else {
             return Ok(None);
         };
         let next_ts = next_timestamp_after(Some(&existing.updated_at));
-        let updated = mutator(&existing, next_ts);
+        let updated = mutator(&existing, next_ts)?;
         let (outcome, _) =
-            Self::apply_note_mutation_in_tx(&tx, updated, Some(reason), force_allow_clear)?;
-        tx.commit().map_err(|e| format!("TXコミット失敗: {e}"))?;
+            Self::apply_note_mutation_in_tx(&tx, updated, Some(reason), force_allow_clear)
+                .map_err(NoteMutateError::Internal)?;
+        tx.commit()
+            .map_err(|e| NoteMutateError::Internal(format!("TXコミット失敗: {e}")))?;
         Ok(Some(outcome))
     }
 
@@ -538,15 +577,17 @@ impl SqliteStore {
             .map_err(|e| format!("履歴一覧クエリ失敗: {e}"))?;
         let rows = stmt
             .query_map(params![note_id], |row| {
+                let rev_id: i64 = row.get(0)?;
                 let payload_str: String = row.get(7)?;
-                let payload: Value = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+                let payload =
+                    parse_payload_or_warn("note_revisions", &rev_id.to_string(), &payload_str);
                 let title = payload
                     .get("title")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
                 Ok(NoteRevisionMeta {
-                    rev_id: row.get(0)?,
+                    rev_id,
                     sync_seq: row.get(1)?,
                     updated_at: row.get(2)?,
                     deleted: row.get::<_, i32>(3)? != 0,
@@ -565,7 +606,11 @@ impl SqliteStore {
         Ok(out)
     }
 
-    pub fn restore_revision(&self, note_id: &str, rev_id: i64) -> Result<Option<RemoteNote>, String> {
+    pub fn restore_revision(
+        &self,
+        note_id: &str,
+        rev_id: i64,
+    ) -> Result<Option<RemoteNote>, String> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction().map_err(|e| format!("TX開始失敗: {e}"))?;
         let rev: Option<NoteRevisionRecord> = tx
@@ -575,10 +620,15 @@ impl SqliteStore {
                  WHERE note_id = ?1 AND rev_id = ?2",
                 params![note_id, rev_id],
                 |row| {
+                    let row_note_id: String = row.get(0)?;
                     let payload_str: String = row.get(2)?;
-                    let payload: Value = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+                    let payload = parse_payload_or_warn(
+                        "note_revisions",
+                        &format!("{row_note_id}#{rev_id}"),
+                        &payload_str,
+                    );
                     Ok(NoteRevisionRecord {
-                        note_id: row.get(0)?,
+                        note_id: row_note_id,
                         device_id: row.get(1)?,
                         payload,
                     })
@@ -667,10 +717,10 @@ impl SqliteStore {
             return Ok(false);
         }
 
-        let raw = fs::read_to_string(legacy_json_path)
-            .map_err(|e| format!("旧JSON読込失敗: {e}"))?;
-        let legacy: ServerStore = serde_json::from_str(&raw)
-            .map_err(|e| format!("旧JSONパース失敗: {e}"))?;
+        let raw =
+            fs::read_to_string(legacy_json_path).map_err(|e| format!("旧JSON読込失敗: {e}"))?;
+        let legacy: ServerStore =
+            serde_json::from_str(&raw).map_err(|e| format!("旧JSONパース失敗: {e}"))?;
 
         let tx = conn.transaction().map_err(|e| format!("TX開始失敗: {e}"))?;
         for note in legacy.notes.values() {
@@ -715,10 +765,11 @@ impl SqliteStore {
                 .map_err(|e| format!("notesクエリ失敗: {e}"))?;
             let rows = stmt
                 .query_map([], |row| {
+                    let id: String = row.get(0)?;
                     let payload_str: String = row.get(4)?;
-                    let payload: Value = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+                    let payload = parse_payload_or_warn("notes", &id, &payload_str);
                     Ok(RemoteNote {
-                        id: row.get(0)?,
+                        id,
                         updated_at: row.get(1)?,
                         deleted: row.get::<_, i32>(2)? != 0,
                         device_id: row.get(3)?,
@@ -727,7 +778,8 @@ impl SqliteStore {
                     })
                 })
                 .map_err(|e| format!("notes読込失敗: {e}"))?;
-            for r in rows.flatten() {
+            for r in rows {
+                let r = r.map_err(|e| format!("notes行読込失敗: {e}"))?;
                 notes.insert(r.id.clone(), r);
             }
         }
@@ -739,10 +791,11 @@ impl SqliteStore {
                 .map_err(|e| format!("chatsクエリ失敗: {e}"))?;
             let rows = stmt
                 .query_map([], |row| {
+                    let id: String = row.get(0)?;
                     let payload_str: String = row.get(4)?;
-                    let payload: Value = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+                    let payload = parse_payload_or_warn("chats", &id, &payload_str);
                     Ok(RemoteChatRecord {
-                        id: row.get(0)?,
+                        id,
                         kind: row.get(1)?,
                         updated_at: row.get(2)?,
                         deleted: row.get::<_, i32>(3)? != 0,
@@ -750,7 +803,8 @@ impl SqliteStore {
                     })
                 })
                 .map_err(|e| format!("chats読込失敗: {e}"))?;
-            for r in rows.flatten() {
+            for r in rows {
+                let r = r.map_err(|e| format!("chats行読込失敗: {e}"))?;
                 chats.insert(r.id.clone(), r);
             }
         }
@@ -770,7 +824,8 @@ impl SqliteStore {
                     })
                 })
                 .map_err(|e| format!("presences読込失敗: {e}"))?;
-            for r in rows.flatten() {
+            for r in rows {
+                let r = r.map_err(|e| format!("presences行読込失敗: {e}"))?;
                 presences.insert(r.note_id.clone(), r);
             }
         }
@@ -817,6 +872,137 @@ impl SqliteStore {
             .map_err(|e| format!("プレゼンス削除失敗: {e}"))?;
         Ok(())
     }
+
+    pub fn delete_presences(&self, note_ids: &[String]) -> Result<(), String> {
+        if note_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction().map_err(|e| format!("TX開始失敗: {e}"))?;
+        for note_id in note_ids {
+            tx.execute("DELETE FROM presences WHERE note_id = ?1", params![note_id])
+                .map_err(|e| format!("期限切れプレゼンス削除失敗: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("TXコミット失敗: {e}"))?;
+        Ok(())
+    }
+
+    pub fn quick_check(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare("PRAGMA quick_check")
+            .map_err(|e| format!("quick_checkクエリ失敗: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("quick_check実行失敗: {e}"))?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row.map_err(|e| format!("quick_check行読込失敗: {e}"))?);
+        }
+        if messages.len() == 1 && messages[0].eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(format!(
+                "SQLite quick_check failed: {}",
+                messages.join("; ")
+            ))
+        }
+    }
+
+    pub fn wal_checkpoint_truncate(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let (busy, log, checkpointed): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| format!("WALチェックポイント失敗: {e}"))?;
+        if busy != 0 {
+            return Err(format!(
+                "WAL checkpoint busy (busy={busy}, log={log}, checkpointed={checkpointed})"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn backup_if_due(
+        &self,
+        backup_dir: &Path,
+        keep: usize,
+        min_interval_hours: u64,
+    ) -> Result<Option<PathBuf>, String> {
+        fs::create_dir_all(backup_dir)
+            .map_err(|e| format!("バックアップディレクトリ作成失敗: {e}"))?;
+
+        let mut existing: Vec<(String, PathBuf, Option<SystemTime>)> = Vec::new();
+        for entry in fs::read_dir(backup_dir)
+            .map_err(|e| format!("バックアップディレクトリ読込失敗: {e}"))?
+        {
+            let entry = entry.map_err(|e| format!("バックアップエントリ読込失敗: {e}"))?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_auto_backup_name(name) {
+                continue;
+            }
+            let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+            existing.push((name.to_string(), path, modified));
+        }
+
+        if min_interval_hours > 0 {
+            let min_age = StdDuration::from_secs(min_interval_hours.saturating_mul(3600));
+            let now = SystemTime::now();
+            if existing.iter().any(|(_, _, modified)| {
+                modified
+                    .and_then(|m| now.duration_since(m).ok())
+                    .map(|age| age < min_age)
+                    .unwrap_or(false)
+            }) {
+                return Ok(None);
+            }
+        }
+
+        let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let mut target =
+            backup_dir.join(format!("{AUTO_BACKUP_PREFIX}{stamp}{AUTO_BACKUP_SUFFIX}"));
+        let mut suffix_idx = 1u32;
+        while target.exists() {
+            target = backup_dir.join(format!(
+                "{AUTO_BACKUP_PREFIX}{stamp}-{suffix_idx:03}{AUTO_BACKUP_SUFFIX}"
+            ));
+            suffix_idx += 1;
+        }
+        let target_str = target.to_string_lossy().to_string();
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute("VACUUM INTO ?1", params![target_str])
+                .map_err(|e| format!("VACUUM INTO バックアップ失敗: {e}"))?;
+        }
+
+        if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+            let modified = fs::metadata(&target).ok().and_then(|m| m.modified().ok());
+            existing.push((name.to_string(), target.clone(), modified));
+        }
+
+        existing.sort_by(|a, b| b.0.cmp(&a.0));
+        if keep > 0 && existing.len() > keep {
+            for (_, old_path, _) in existing.into_iter().skip(keep) {
+                let _ = fs::remove_file(old_path);
+            }
+        }
+
+        Ok(Some(target))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_sql_for_test(&self, sql: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(sql)
+            .map_err(|e| format!("test sql failed: {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -826,7 +1012,8 @@ mod tests {
 
     #[test]
     fn sqlite_migrates_legacy_json_and_persists() {
-        let dir = std::env::temp_dir().join(format!("notelet-server-sqlite-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("notelet-server-sqlite-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let legacy_json = dir.join("notelet-server-store.json");
@@ -848,12 +1035,18 @@ mod tests {
             notes,
             ..ServerStore::default()
         };
-        fs::write(&legacy_json, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+        fs::write(
+            &legacy_json,
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
 
         let db = SqliteStore::open(&db_path).unwrap();
         assert!(db.migrate_from_json_if_needed(&legacy_json).unwrap());
         assert!(!legacy_json.exists());
-        assert!(dir.join("notelet-server-store.json.pre-sqlite.bak").exists());
+        assert!(dir
+            .join("notelet-server-store.json.pre-sqlite.bak")
+            .exists());
 
         let loaded = db.load_snapshot().unwrap();
         assert_eq!(loaded.notes.len(), 1);
@@ -960,5 +1153,173 @@ mod tests {
         let titles: Vec<&str> = revs.iter().map(|r| r.title.as_str()).collect();
         assert!(titles.contains(&"recent-del"));
         assert!(!titles.contains(&"old-del"));
+    }
+
+    #[test]
+    fn sqlite_crud_round_trip_for_notes_chats_and_presence() {
+        let dir =
+            std::env::temp_dir().join(format!("notelet-server-crud-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("notelet-server.db");
+
+        {
+            let db = SqliteStore::open(&db_path).unwrap();
+            db.quick_check().unwrap();
+            let batch = db
+                .apply_sync_notes(&[RemoteNote {
+                    id: "n1".to_string(),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                    deleted: false,
+                    device_id: "pc".to_string(),
+                    payload: json!({ "title": "first", "segments": [{ "text": "hello" }] }),
+                    sync_seq: 0,
+                }])
+                .unwrap();
+            assert_eq!(batch.accepted, vec!["n1"]);
+
+            let del_batch = db
+                .apply_sync_notes(&[RemoteNote {
+                    id: "n1".to_string(),
+                    updated_at: "2026-01-02T00:00:00Z".to_string(),
+                    deleted: true,
+                    device_id: "pc".to_string(),
+                    payload: json!({ "title": "first" }),
+                    sync_seq: 0,
+                }])
+                .unwrap();
+            assert_eq!(del_batch.accepted, vec!["n1"]);
+
+            db.upsert_chats(&[RemoteChatRecord {
+                id: "c1".to_string(),
+                kind: "main".to_string(),
+                updated_at: "2026-01-01T00:00:00.000Z".to_string(),
+                deleted: false,
+                payload: json!({ "messages": [{ "text": "hi" }] }),
+            }])
+            .unwrap();
+
+            db.upsert_presence(&PresenceInfo {
+                note_id: "n1".to_string(),
+                device_id: "d1".to_string(),
+                device_name: "Phone".to_string(),
+                heartbeat_at: "2026-01-01T00:00:00.000Z".to_string(),
+            })
+            .unwrap();
+            db.upsert_presence(&PresenceInfo {
+                note_id: "n2".to_string(),
+                device_id: "d2".to_string(),
+                device_name: "PC".to_string(),
+                heartbeat_at: "2026-01-01T00:00:00.000Z".to_string(),
+            })
+            .unwrap();
+            db.delete_presence("n2").unwrap();
+            db.wal_checkpoint_truncate().unwrap();
+        }
+
+        let reopened = SqliteStore::open(&db_path).unwrap();
+        let snap = reopened.load_snapshot().unwrap();
+        assert!(snap.notes["n1"].deleted);
+        assert_eq!(snap.chats["c1"].payload["messages"][0]["text"], "hi");
+        assert!(snap.presences.contains_key("n1"));
+        assert!(!snap.presences.contains_key("n2"));
+
+        reopened.delete_presences(&["n1".to_string()]).unwrap();
+        let snap2 = reopened.load_snapshot().unwrap();
+        assert!(snap2.presences.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_invalid_legacy_json_returns_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "notelet-server-bad-json-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = dir.join("notelet-server-store.json");
+        let db_path = dir.join("notelet-server.db");
+        fs::write(&legacy_json, "{ not valid json").unwrap();
+
+        let db = SqliteStore::open(&db_path).unwrap();
+        assert!(db.migrate_from_json_if_needed(&legacy_json).is_err());
+        assert!(legacy_json.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_snapshot_keeps_corrupted_payload_row_and_propagates_sql_error() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        db.exec_sql_for_test(
+            "INSERT INTO notes (id, updated_at, deleted, device_id, payload, sync_seq) VALUES
+             ('bad', '2026-01-01T00:00:00Z', 0, 'pc', '{broken-json', 1),
+             ('ok', '2026-01-02T00:00:00Z', 0, 'pc', '{\"title\":\"valid\"}', 2);",
+        )
+        .unwrap();
+
+        let snap = db.load_snapshot().unwrap();
+        assert_eq!(snap.notes.len(), 2);
+        assert_eq!(snap.notes["bad"].payload, Value::Null);
+        assert_eq!(snap.notes["ok"].payload["title"], "valid");
+
+        db.exec_sql_for_test("DROP TABLE chats;").unwrap();
+        assert!(db.load_snapshot().is_err());
+    }
+
+    #[test]
+    fn backup_if_due_creates_skips_rotates_and_preserves_manual_bak() {
+        let dir =
+            std::env::temp_dir().join(format!("notelet-server-backup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("notelet-server.db");
+        let backup_dir = dir.join("backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+
+        let manual_bak = backup_dir.join("manual-keep.bak");
+        fs::write(&manual_bak, b"manual").unwrap();
+
+        let db = SqliteStore::open(&db_path).unwrap();
+        db.upsert_chats(&[RemoteChatRecord {
+            id: "c1".to_string(),
+            kind: "main".to_string(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_string(),
+            deleted: false,
+            payload: json!({ "ok": true }),
+        }])
+        .unwrap();
+
+        let first = db.backup_if_due(&backup_dir, 5, 12).unwrap();
+        assert!(first.is_some());
+        let first_path = first.unwrap();
+        let backup_db = SqliteStore::open(&first_path).unwrap();
+        backup_db.quick_check().unwrap();
+        assert!(backup_db.load_snapshot().unwrap().chats.contains_key("c1"));
+        drop(backup_db);
+
+        // Within 12h window -> skipped
+        assert!(db.backup_if_due(&backup_dir, 5, 12).unwrap().is_none());
+
+        // Force 6 more backups -> only 5 auto backups remain, manual .bak preserved
+        for _ in 0..6 {
+            assert!(db.backup_if_due(&backup_dir, 5, 0).unwrap().is_some());
+        }
+        let auto_count = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(is_auto_backup_name)
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(auto_count, 5);
+        assert!(manual_bak.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
