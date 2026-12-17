@@ -5,7 +5,7 @@ edition = "2021"
 description = "Notelet companion server for Windows over Tailscale"
 
 [dependencies]
-axum = { version = "0.7", features = ["json"] }
+axum = { version = "0.8", features = ["json"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
