@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ok"], true);
         assert_eq!(body["service"], "notelet-server");
-        assert_eq!(body["version"], "0.4.0");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         assert!(body.get("entity_counts").is_none());
 
         let (status, detail) = json_request(&app, "GET", "/health?detail=1", None, None).await;
@@ -1172,7 +1172,7 @@ mod tests {
         let (st, hs) = json_request(&app, "GET", "/api/v2/handshake", Some("tok"), None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(hs["protocol_version"], 2);
-        assert_eq!(hs["server_version"], "0.4.0");
+        assert_eq!(hs["server_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(hs["auth_required"], true);
         assert_eq!(hs["entity_counts"]["note"], 1);
         assert_eq!(hs["entity_counts"]["folder"], 0);
@@ -1402,7 +1402,11 @@ mod tests {
             .unwrap();
         let first_text = String::from_utf8_lossy(&first_chunk);
         assert!(first_text.contains("event: connected"));
-        assert!(first_text.contains("\"server_version\":\"0.4.0\""));
+        assert!(first_text.contains(concat!(
+            "\"server_version\":\"",
+            env!("CARGO_PKG_VERSION"),
+            "\""
+        )));
 
         state.publish_sse(SseMessage::Change {
             latest_seq: 42,
@@ -1504,10 +1508,13 @@ mod tests {
         let app2 = routes::build_router(mock_state);
         let (st, body) = json_request(&app2, "GET", "/api/update/check", Some("tok"), None).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(body["current_version"], "0.4.0");
+        assert_eq!(body["current_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["latest_version"], "0.5.0-rc.1");
         assert_eq!(body["update_available"], true);
-        assert_eq!(*captured_ua.lock().unwrap(), "Notelet-Server/0.4.0");
+        assert_eq!(
+            *captured_ua.lock().unwrap(),
+            concat!("Notelet-Server/", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[tokio::test]
