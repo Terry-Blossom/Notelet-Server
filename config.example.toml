@@ -1,0 +1,53 @@
+# Notelet-Server v0.4.0 設定ファイル例
+# 配置先: <data_dir>/config.toml (既定: %LOCALAPPDATA%\Notelet-Server\config.toml)
+# 注意: 環境変数が設定されている場合は、環境変数が config.toml より優先されます。
+#       token や github_token などの秘密情報は環境変数での管理を推奨します。
+
+# 待ち受けアドレスとポート
+bind = "0.0.0.0"
+port = 8765
+
+# Bearer 認証トークン（未設定時は認証なし。環境変数 NOTELET_SERVER_TOKEN 優先）
+# token = "replace-with-strong-random-token"
+
+# ログ出力先ディレクトリ（未設定時は標準出力のみ。設定すると日次ローテーション・7ファイル保持）
+# log_dir = "C:\\Users\\you\\AppData\\Local\\Notelet-Server\\logs"
+
+# ログレベル（環境変数 RUST_LOG 優先。例: "info", "notelet_server=debug,tower_http=info"）
+log_level = "info"
+
+# CORS 許可オリジン（カンマ区切り文字列または配列。未設定時は後方互換のため permissive）
+# cors_origins = ["http://localhost:1420", "tauri://localhost"]
+
+# 録音中プレゼンスの TTL（秒）
+presence_ttl_secs = 120
+
+# 同時実行制御（超過時は HTTP 429 + Retry-After: 5）
+asr_max_concurrency = 2
+proxy_max_concurrency = 8
+
+# IP 単位の認証失敗レート制限（60秒あたりの最大失敗回数。超過時は HTTP 429 + Retry-After: 60）
+auth_max_failures_per_min = 10
+
+# ローカル Whisper サーバーの URL
+whisper_url = "http://127.0.0.1:8178/inference"
+
+# /api/process/proxy の許可ホスト（カンマ区切り文字列または配列、SSRF 対策）
+# proxy_allow_hosts = [
+#   "api.openai.com",
+#   "api.anthropic.com",
+#   "generativelanguage.googleapis.com",
+#   "api.groq.com",
+#   "api.deepgram.com",
+#   "api.soniox.com",
+#   "api.stepfun.ai",
+#   "api.stepfun.com",
+#   "localhost",
+#   "127.0.0.1",
+#   "::1",
+# ]
+
+# GitHub Release による更新チェック
+update_check_enabled = true
+update_repo = "Terry-Blossom/Notelet-Server"
+# github_token = ""

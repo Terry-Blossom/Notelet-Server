@@ -1,729 +1,18 @@
-use axum::{
-    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
-    response::IntoResponse,
-    routing::{get, post},
-    Json, Router,
-};
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::{
-    cmp::Ordering,
-    collections::BTreeMap,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tower_http::cors::{AllowOrigin, CorsLayer};
-
-const DEFAULT_PRESENCE_TTL_SECS: i64 = 120;
-const MAX_BODY_LIMIT_BYTES: usize = 72 * 1024 * 1024;
-const AUTO_BACKUP_KEEP: usize = 5;
-const AUTO_BACKUP_INTERVAL_HOURS: u64 = 12;
-
 mod asr;
+mod config;
 mod mcp;
+mod models;
+mod routes;
 mod security;
+mod state;
 mod store;
 mod update;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemoteNote {
-    pub id: String,
-    pub updated_at: String,
-    #[serde(default)]
-    pub deleted: bool,
-    #[serde(default)]
-    pub device_id: String,
-    #[serde(default)]
-    pub payload: Value,
-    #[serde(default)]
-    pub sync_seq: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemoteChatRecord {
-    pub id: String,
-    pub kind: String,
-    pub updated_at: String,
-    #[serde(default)]
-    pub deleted: bool,
-    #[serde(default)]
-    pub payload: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PresenceInfo {
-    pub note_id: String,
-    pub device_id: String,
-    pub device_name: String,
-    pub heartbeat_at: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ServerStore {
-    notes: BTreeMap<String, RemoteNote>,
-    chats: BTreeMap<String, RemoteChatRecord>,
-    presences: BTreeMap<String, PresenceInfo>,
-}
-
-pub struct AppState {
-    db: store::SqliteStore,
-    proxy_allow_hosts: Vec<String>,
-    token: Option<String>,
-    store: Mutex<ServerStore>,
-    pub(crate) http_client: reqwest::Client,
-    pub(crate) presence_ttl_secs: i64,
-    pub(crate) update: update::UpdateService,
-}
-
-fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("failed to build shared reqwest client")
-}
-
-fn load_presence_ttl_secs_from_env() -> i64 {
-    std::env::var("NOTELET_SERVER_PRESENCE_TTL_SECS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .map(|n| n.min(86_400 * 30) as i64)
-        .unwrap_or(DEFAULT_PRESENCE_TTL_SECS)
-}
-
-impl AppState {
-    pub(crate) fn store_lock(&self) -> std::sync::MutexGuard<'_, ServerStore> {
-        self.store.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(crate) fn mutate_active_note<F>(
-        &self,
-        note_id: &str,
-        reason: &str,
-        force_allow_clear: bool,
-        mutator: F,
-    ) -> Result<Option<store::NoteMutationOutcome>, store::NoteMutateError>
-    where
-        F: FnOnce(&RemoteNote, String) -> Result<RemoteNote, store::NoteMutateError>,
-    {
-        let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = self
-            .db
-            .mutate_active_note(note_id, reason, force_allow_clear, mutator)?;
-        if let Some(store::NoteMutationOutcome::Accepted(ref stored)) = outcome {
-            guard.notes.insert(stored.id.clone(), stored.clone());
-        }
-        Ok(outcome)
-    }
-
-    #[cfg(test)]
-    pub fn new_for_test(token: Option<String>, mut store: ServerStore) -> Arc<Self> {
-        let db = store::SqliteStore::open_in_memory().expect("in-memory sqlite");
-        let all_notes: Vec<RemoteNote> = store.notes.values().cloned().collect();
-        let all_chats: Vec<RemoteChatRecord> = store.chats.values().cloned().collect();
-        db.seed_notes_for_test(&all_notes).expect("seed notes");
-        let _ = db.upsert_chats(&all_chats);
-        for p in store.presences.values() {
-            let _ = db.upsert_presence(p);
-        }
-        let loaded = db.load_snapshot().expect("load seeded snapshot");
-        store.notes = loaded.notes;
-        Arc::new(Self {
-            db,
-            proxy_allow_hosts: security::load_allow_hosts_from_env(),
-            token,
-            store: Mutex::new(store),
-            http_client: build_http_client(),
-            presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
-            update: update::UpdateService::from_env(),
-        })
-    }
-
-    fn check_auth(&self, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
-        let Some(expected) = &self.token else {
-            return Ok(());
-        };
-        let auth = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let provided = auth.strip_prefix("Bearer ").unwrap_or(auth).trim();
-        if security::constant_time_eq(provided, expected) {
-            Ok(())
-        } else {
-            Err((
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "Unauthorized: invalid or missing Bearer token" })),
-            ))
-        }
-    }
-}
-
-fn default_data_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("NOTELET_SERVER_DATA_DIR") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Notelet-Server")
-}
-
-pub(crate) fn format_utc_millis(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
-pub(crate) fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw.trim())
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
-}
-
-pub(crate) fn normalize_utc(raw: &str) -> String {
-    parse_rfc3339_utc(raw)
-        .map(format_utc_millis)
-        .unwrap_or_else(|| raw.trim().to_string())
-}
-
-pub(crate) fn compare_timestamps(a: &str, b: &str) -> Ordering {
-    match (parse_rfc3339_utc(a), parse_rfc3339_utc(b)) {
-        (Some(da), Some(db)) => da.cmp(&db),
-        _ => a.trim().cmp(b.trim()),
-    }
-}
-
-async fn health() -> impl IntoResponse {
-    Json(json!({
-        "ok": true,
-        "service": "notelet-server",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
-}
-
-#[derive(Deserialize)]
-struct NotesSyncRequest {
-    #[serde(default)]
-    notes: Vec<RemoteNote>,
-    #[serde(default)]
-    cursor: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-#[derive(Serialize)]
-struct NotesSyncResponse {
-    notes: Vec<RemoteNote>,
-    cursor: Option<String>,
-    accepted: Vec<String>,
-    conflicts: Vec<store::NoteConflict>,
-    failed: Vec<store::NoteFailure>,
-    has_more: bool,
-    protocol_version: u32,
-}
-
-async fn sync_notes(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<NotesSyncRequest>,
-) -> Result<Json<NotesSyncResponse>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let limit = req.limit.unwrap_or(500).clamp(1, 500);
-    let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-
-    let batch = state.db.apply_sync_notes(&req.notes).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-    })?;
-
-    for note in &batch.mutated {
-        guard.notes.insert(note.id.clone(), note.clone());
-    }
-
-    let max_sync_seq = state.db.max_sync_seq().map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-    })?;
-
-    let all: Vec<RemoteNote> = guard.notes.values().cloned().collect();
-    let mut filtered: Vec<RemoteNote> = match req
-        .cursor
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-    {
-        Some(raw) if raw.starts_with("seq:") => {
-            let last_seq = raw
-                .strip_prefix("seq:")
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .map(|n| n.max(0))
-                .unwrap_or(0);
-            all.into_iter().filter(|n| n.sync_seq > last_seq).collect()
-        }
-        Some(raw) => {
-            if let Some((ts, last_id)) = raw.split_once('|') {
-                all.into_iter()
-                    .filter(|n| match compare_timestamps(&n.updated_at, ts) {
-                        Ordering::Greater => true,
-                        Ordering::Equal => n.id.as_str() > last_id,
-                        Ordering::Less => false,
-                    })
-                    .collect()
-            } else {
-                all.into_iter()
-                    .filter(|n| compare_timestamps(&n.updated_at, raw) == Ordering::Greater)
-                    .collect()
-            }
-        }
-        None => all.into_iter().filter(|n| n.sync_seq > 0).collect(),
-    };
-
-    filtered.sort_by(|a, b| a.sync_seq.cmp(&b.sync_seq).then_with(|| a.id.cmp(&b.id)));
-    let has_more = filtered.len() > limit;
-    if has_more {
-        filtered.truncate(limit);
-    }
-
-    let new_cursor = filtered
-        .last()
-        .map(|n| format!("seq:{}", n.sync_seq))
-        .or_else(|| Some(format!("seq:{max_sync_seq}")));
-
-    Ok(Json(NotesSyncResponse {
-        notes: filtered,
-        cursor: new_cursor,
-        accepted: batch.accepted,
-        conflicts: batch.conflicts,
-        failed: batch.failed,
-        has_more,
-        protocol_version: 2,
-    }))
-}
-
-async fn sync_manifest(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<store::ManifestResponse>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let max_sync_seq = state.db.max_sync_seq().map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-    })?;
-    let mut items: Vec<store::ManifestItem> = guard
-        .notes
-        .values()
-        .map(|n| store::ManifestItem {
-            id: n.id.clone(),
-            updated_at: n.updated_at.clone(),
-            deleted: n.deleted,
-            sync_seq: n.sync_seq,
-            seg_cnt: store::segment_count(&n.payload),
-        })
-        .collect();
-    items.sort_by(|a, b| a.sync_seq.cmp(&b.sync_seq).then_with(|| a.id.cmp(&b.id)));
-    Ok(Json(store::ManifestResponse {
-        max_sync_seq,
-        items,
-    }))
-}
-
-async fn list_note_revisions(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let revisions = state.db.list_revisions(&id).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-    })?;
-    Ok(Json(json!({
-        "note_id": id,
-        "revisions": revisions,
-    })))
-}
-
-async fn restore_note_revision(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath((id, rev_id)): AxumPath<(String, i64)>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let restored = state.db.restore_revision(&id, rev_id).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-    })?;
-    let Some(note) = restored else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("Revision not found: {id}#{rev_id}") })),
-        ));
-    };
-    guard.notes.insert(note.id.clone(), note.clone());
-    Ok(Json(json!({
-        "ok": true,
-        "note": note,
-    })))
-}
-
-async fn get_note(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(Json(json!({ "note": guard.notes.get(&id) })))
-}
-
-#[derive(Deserialize)]
-struct ChatsSyncRequest {
-    #[serde(default)]
-    chats: Vec<RemoteChatRecord>,
-    #[serde(default)]
-    cursor: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-#[derive(Serialize)]
-struct ChatsSyncResponse {
-    chats: Vec<RemoteChatRecord>,
-    cursor: Option<String>,
-    has_more: bool,
-}
-
-async fn sync_chats(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<ChatsSyncRequest>,
-) -> Result<Json<ChatsSyncResponse>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let limit = req.limit.unwrap_or(500).clamp(1, 500);
-    let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let mut staged: BTreeMap<String, RemoteChatRecord> = BTreeMap::new();
-
-    for incoming in req.chats {
-        let norm_ts = normalize_utc(&incoming.updated_at);
-        let existing_ts = staged
-            .get(&incoming.id)
-            .or_else(|| guard.chats.get(&incoming.id))
-            .map(|c| c.updated_at.as_str());
-        let replace = match existing_ts {
-            Some(ts) => compare_timestamps(&norm_ts, ts) != Ordering::Less,
-            None => true,
-        };
-        if replace {
-            let chat = RemoteChatRecord {
-                updated_at: norm_ts,
-                ..incoming
-            };
-            staged.insert(chat.id.clone(), chat);
-        }
-    }
-
-    if !staged.is_empty() {
-        let changed_chats: Vec<RemoteChatRecord> = staged.values().cloned().collect();
-        state.db.upsert_chats(&changed_chats).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
-            )
-        })?;
-        for (id, chat) in staged {
-            guard.chats.insert(id, chat);
-        }
-    }
-
-    let trimmed_cursor = req
-        .cursor
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty());
-    let mut filtered: Vec<RemoteChatRecord> = match trimmed_cursor {
-        Some(raw) => {
-            if let Some((ts, last_id)) = raw.split_once('|') {
-                guard
-                    .chats
-                    .values()
-                    .filter(|c| match compare_timestamps(&c.updated_at, ts) {
-                        Ordering::Greater => true,
-                        Ordering::Equal => c.id.as_str() > last_id,
-                        Ordering::Less => false,
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                guard
-                    .chats
-                    .values()
-                    .filter(|c| compare_timestamps(&c.updated_at, raw) == Ordering::Greater)
-                    .cloned()
-                    .collect()
-            }
-        }
-        None => guard.chats.values().cloned().collect(),
-    };
-
-    filtered.sort_by(|a, b| {
-        compare_timestamps(&a.updated_at, &b.updated_at).then_with(|| a.id.cmp(&b.id))
-    });
-    let has_more = filtered.len() > limit;
-    if has_more {
-        filtered.truncate(limit);
-    }
-
-    let new_cursor = filtered
-        .last()
-        .map(|c| format!("{}|{}", c.updated_at, c.id))
-        .or_else(|| trimmed_cursor.map(str::to_string));
-
-    Ok(Json(ChatsSyncResponse {
-        chats: filtered,
-        cursor: new_cursor,
-        has_more,
-    }))
-}
-
-fn purge_expired_presences_locked(
-    db: &store::SqliteStore,
-    guard: &mut ServerStore,
-    ttl_secs: i64,
-    now: DateTime<Utc>,
-) -> Result<(), String> {
-    let ttl = ChronoDuration::seconds(ttl_secs);
-    let expired_ids: Vec<String> = guard
-        .presences
-        .iter()
-        .filter(|(_, p)| match parse_rfc3339_utc(&p.heartbeat_at) {
-            Some(hb) => now.signed_duration_since(hb) >= ttl,
-            None => true,
-        })
-        .map(|(note_id, _)| note_id.clone())
-        .collect();
-    if expired_ids.is_empty() {
-        return Ok(());
-    }
-    db.delete_presences(&expired_ids)?;
-    for note_id in expired_ids {
-        guard.presences.remove(&note_id);
-    }
-    Ok(())
-}
-
-async fn upsert_presence(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(mut presence): Json<PresenceInfo>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let now = Utc::now();
-    presence.heartbeat_at = if presence.heartbeat_at.trim().is_empty() {
-        format_utc_millis(now)
-    } else {
-        normalize_utc(&presence.heartbeat_at)
-    };
-    let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    purge_expired_presences_locked(&state.db, &mut guard, state.presence_ttl_secs, now).map_err(
-        |e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
-            )
-        },
-    )?;
-    state.db.upsert_presence(&presence).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-    })?;
-    guard.presences.insert(presence.note_id.clone(), presence);
-    Ok(Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-struct PresenceDeleteQuery {
-    note_id: String,
-    device_id: String,
-}
-
-async fn delete_presence(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(q): Query<PresenceDeleteQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    let should_delete = guard
-        .presences
-        .get(&q.note_id)
-        .map(|cur| cur.device_id == q.device_id)
-        .unwrap_or(false);
-    if should_delete {
-        state.db.delete_presence(&q.note_id).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
-            )
-        })?;
-        guard.presences.remove(&q.note_id);
-    }
-    Ok(Json(json!({ "ok": true })))
-}
-
-async fn list_presence(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    purge_expired_presences_locked(&state.db, &mut guard, state.presence_ttl_secs, Utc::now())
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e })),
-            )
-        })?;
-    let list: Vec<PresenceInfo> = guard.presences.values().cloned().collect();
-    Ok(Json(json!({ "presences": list })))
-}
-
-#[derive(Deserialize)]
-struct OffloadProcessRequest {
-    endpoint: String,
-    #[serde(default)]
-    api_key: String,
-    body: Value,
-}
-
-/// Optional server-side offload proxy so mobile clients can delegate heavy LLM/ASR requests through the Windows host over Tailscale.
-async fn offload_process(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<OffloadProcessRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
-    let target_url = security::validate_proxy_url_resolved(&req.endpoint, &state.proxy_allow_hosts)
-        .await
-        .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "error": e }))))?;
-    let mut builder = state
-        .http_client
-        .post(target_url)
-        .timeout(Duration::from_secs(120))
-        .json(&req.body);
-    if !req.api_key.trim().is_empty() {
-        builder = builder.bearer_auth(req.api_key.trim());
-    }
-    let resp = builder.send().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("Upstream error: {e}") })),
-        )
-    })?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
-        if !status.is_success() {
-            if text.trim().is_empty() {
-                json!({ "error": format!("Upstream returned HTTP {}", status.as_u16()) })
-            } else {
-                json!({ "error": text })
-            }
-        } else if text.trim().is_empty() {
-            json!({})
-        } else {
-            json!({ "text": text })
-        }
-    });
-    if !status.is_success() {
-        return Err((
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            Json(v),
-        ));
-    }
-    Ok(Json(v))
-}
-
-fn build_cors_layer(raw_origins: Option<&str>, warn: bool) -> CorsLayer {
-    let mut origins: Vec<HeaderValue> = Vec::new();
-    if let Some(raw) = raw_origins {
-        for part in raw.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match HeaderValue::from_str(trimmed) {
-                Ok(val) => origins.push(val),
-                Err(e) if warn => {
-                    eprintln!("WARNING: ignoring invalid NOTELET_SERVER_CORS_ORIGINS entry '{trimmed}': {e}");
-                }
-                Err(_) => {}
-            }
-        }
-    }
-    if origins.is_empty() {
-        if warn {
-            eprintln!("WARNING: NOTELET_SERVER_CORS_ORIGINS is not set; using permissive CORS for backward compatibility.");
-        }
-        CorsLayer::permissive()
-    } else {
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::list(origins))
-            .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
-    }
-}
-
-pub fn build_router_with_cors(state: Arc<AppState>, cors: CorsLayer) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/api/sync/notes", post(sync_notes))
-        .route("/api/sync/manifest", get(sync_manifest))
-        .route("/api/notes/:id", get(get_note))
-        .route("/api/notes/:id/revisions", get(list_note_revisions))
-        .route(
-            "/api/notes/:id/revisions/:rev_id/restore",
-            post(restore_note_revision),
-        )
-        .route("/api/sync/chats", post(sync_chats))
-        .route(
-            "/api/presence",
-            get(list_presence)
-                .post(upsert_presence)
-                .delete(delete_presence),
-        )
-        .route("/api/process/proxy", post(offload_process))
-        .route("/api/asr/transcribe", post(asr::transcribe_local_whisper))
-        .route("/api/update/check", get(update::update_check))
-        .route("/mcp", post(mcp::handle_mcp))
-        .layer(DefaultBodyLimit::max(MAX_BODY_LIMIT_BYTES))
-        .layer(cors)
-        .with_state(state)
-}
-
-pub fn build_router(state: Arc<AppState>) -> Router {
-    let raw_origins = std::env::var("NOTELET_SERVER_CORS_ORIGINS").ok();
-    let cors = build_cors_layer(raw_origins.as_deref(), false);
-    build_router_with_cors(state, cors)
-}
+use chrono::Utc;
+use models::{AUTO_BACKUP_INTERVAL_HOURS, AUTO_BACKUP_KEEP};
+use routes::{build_cors_layer, build_router_with_cors};
+use state::AppState;
+use std::net::SocketAddr;
 
 #[cfg(unix)]
 async fn shutdown_signal() {
@@ -788,104 +77,100 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
-    let data_dir = default_data_dir();
+    let data_dir = config::default_data_dir();
+    let cfg = match config::load_config(&data_dir) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            std::process::exit(1);
+        }
+    };
+    config::init_tracing(cfg.log_dir.as_deref(), &cfg.log_level);
+
     let legacy_json = data_dir.join("notelet-server-store.json");
     let db_path = data_dir.join("notelet-server.db");
     let db = store::SqliteStore::open(&db_path).expect("failed to open SQLite store");
     if let Err(e) = db.quick_check() {
-        eprintln!(
-            "ERROR: SQLite integrity check failed ({}): {e}",
-            db_path.display()
-        );
+        tracing::error!(path = %db_path.display(), error = %e, "SQLite integrity check failed");
         std::process::exit(1);
     }
     match db.migrate_from_json_if_needed(&legacy_json) {
-        Ok(true) => println!(
-            "Migrated legacy JSON store to SQLite: {}",
-            db_path.display()
-        ),
+        Ok(true) => {
+            tracing::info!(path = %db_path.display(), "migrated legacy JSON store to SQLite")
+        }
         Ok(false) => {}
-        Err(e) => eprintln!("Warning: legacy JSON migration skipped: {e}"),
+        Err(e) => tracing::warn!(error = %e, "legacy JSON migration skipped"),
     }
     let backup_dir = data_dir.join("backups");
     match db.backup_if_due(&backup_dir, AUTO_BACKUP_KEEP, AUTO_BACKUP_INTERVAL_HOURS) {
-        Ok(Some(path)) => println!("Created automatic SQLite backup: {}", path.display()),
+        Ok(Some(path)) => tracing::info!(path = %path.display(), "created automatic SQLite backup"),
         Ok(None) => {}
-        Err(e) => eprintln!("WARNING: automatic SQLite backup failed: {e}"),
+        Err(e) => tracing::warn!(error = %e, "automatic SQLite backup failed"),
     }
-    let mut store = db.load_snapshot().expect("failed to load SQLite snapshot");
-    let presence_ttl_secs = load_presence_ttl_secs_from_env();
-    if let Err(e) = purge_expired_presences_locked(&db, &mut store, presence_ttl_secs, Utc::now()) {
-        eprintln!("WARNING: failed to purge expired presences on startup: {e}");
+    if let Err(e) = db.purge_expired_presences(cfg.presence_ttl_secs, Utc::now()) {
+        tracing::warn!(error = %e, "failed to purge expired presences on startup");
     }
-    let token = std::env::var("NOTELET_SERVER_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
 
-    let port: u16 = std::env::var("NOTELET_SERVER_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8765);
-    let bind_host = std::env::var("NOTELET_SERVER_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
-    if token.is_none() {
-        eprintln!(
-            "WARNING: NOTELET_SERVER_TOKEN is not set; API and MCP endpoints are unauthenticated (recommend binding NOTELET_SERVER_BIND=127.0.0.1 or setting a token)."
+    if cfg.token.is_none() {
+        tracing::warn!(
+            "NOTELET_SERVER_TOKEN is not set; API and MCP endpoints are unauthenticated (recommend binding NOTELET_SERVER_BIND=127.0.0.1 or setting a token)."
         );
     }
-    let addr: SocketAddr = format!("{bind_host}:{port}")
+    let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port)
         .parse()
         .expect("Invalid bind address");
 
-    let state = Arc::new(AppState {
-        db,
-        proxy_allow_hosts: security::load_allow_hosts_from_env(),
-        token,
-        store: Mutex::new(store),
-        http_client: build_http_client(),
-        presence_ttl_secs,
-        update: update::UpdateService::from_env(),
-    });
+    let state = AppState::from_config(db, &cfg);
     let state_for_shutdown = state.clone();
-
-    let raw_origins = std::env::var("NOTELET_SERVER_CORS_ORIGINS").ok();
-    let cors = build_cors_layer(raw_origins.as_deref(), true);
+    let cors = build_cors_layer(cfg.cors_origins.as_deref(), true);
     let app = build_router_with_cors(state, cors);
 
-    println!(
-        "Notelet-Server v{} listening on http://{addr}",
-        env!("CARGO_PKG_VERSION")
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        addr = %addr,
+        db_path = %db_path.display(),
+        presence_ttl_secs = cfg.presence_ttl_secs,
+        asr_max_concurrency = cfg.asr_max_concurrency,
+        proxy_max_concurrency = cfg.proxy_max_concurrency,
+        auth_max_failures_per_min = cfg.auth_max_failures_per_min,
+        "Notelet-Server listening"
     );
-    println!("Data store (SQLite): {}", db_path.display());
-    println!("Presence TTL: {presence_ttl_secs}s");
+
     if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .expect("server failed");
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("server failed");
         match state_for_shutdown.db.wal_checkpoint_truncate() {
-            Ok(()) => println!("SQLite WAL checkpoint (TRUNCATE) completed."),
-            Err(e) => eprintln!("WARNING: SQLite WAL checkpoint failed on shutdown: {e}"),
+            Ok(()) => tracing::info!("SQLite WAL checkpoint (TRUNCATE) completed."),
+            Err(e) => tracing::warn!(error = %e, "SQLite WAL checkpoint failed on shutdown"),
         }
     } else {
-        eprintln!("Failed to bind {addr}");
+        tracing::error!(addr = %addr, "failed to bind listener");
         std::process::exit(1);
     }
 }
 
 #[cfg(test)]
-pub fn build_test_router_with_state(state: Arc<AppState>) -> Router {
-    build_router(state)
+pub fn build_test_router_with_state(state: std::sync::Arc<AppState>) -> axum::Router {
+    routes::build_router(state)
 }
 
 #[cfg(test)]
-pub fn build_test_router(token: Option<&str>, store: ServerStore) -> Router {
+pub fn build_test_router(token: Option<&str>, store: models::ServerStore) -> axum::Router {
     let state = AppState::new_for_test(token.map(str::to_string), store);
     build_test_router_with_state(state)
 }
 
 #[cfg(test)]
-pub fn test_store_with_notes() -> ServerStore {
+pub fn test_store_with_notes() -> models::ServerStore {
+    use models::{RemoteNote, ServerStore};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
     let mut notes = BTreeMap::new();
     notes.insert(
         "note-a".to_string(),
@@ -906,6 +191,7 @@ pub fn test_store_with_notes() -> ServerStore {
                 "segments": [{ "speaker": "Alice", "text": "hello" }],
             }),
             sync_seq: 0,
+            version: 1,
         },
     );
     notes.insert(
@@ -917,6 +203,7 @@ pub fn test_store_with_notes() -> ServerStore {
             device_id: "dev".to_string(),
             payload: json!({ "id": "note-deleted", "title": "削除済み" }),
             sync_seq: 0,
+            version: 1,
         },
     );
     ServerStore {
@@ -926,66 +213,17 @@ pub fn test_store_with_notes() -> ServerStore {
 }
 
 #[cfg(test)]
-mod security_tests {
+mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::Request;
-    use tower::ServiceExt;
-
-    #[tokio::test]
-    async fn proxy_blocks_ssrf_to_metadata_ip() {
-        let app = build_test_router(Some("tok"), ServerStore::default());
-        let req = Request::builder()
-            .method("POST")
-            .uri("/api/process/proxy")
-            .header("content-type", "application/json")
-            .header("authorization", "Bearer tok")
-            .body(Body::from(
-                json!({
-                    "endpoint": "http://169.254.169.254/latest/meta-data/",
-                    "body": {}
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn asr_transcribe_requires_auth_and_validates_empty_audio() {
-        let app = build_test_router(Some("tok"), ServerStore::default());
-        let unauth = Request::builder()
-            .method("POST")
-            .uri("/api/asr/transcribe")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({ "audio_base64": "" }).to_string()))
-            .unwrap();
-        assert_eq!(
-            app.clone().oneshot(unauth).await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
-
-        let empty = Request::builder()
-            .method("POST")
-            .uri("/api/asr/transcribe")
-            .header("content-type", "application/json")
-            .header("authorization", "Bearer tok")
-            .body(Body::from(json!({ "audio_base64": "" }).to_string()))
-            .unwrap();
-        assert_eq!(
-            app.oneshot(empty).await.unwrap().status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-}
-
-#[cfg(test)]
-mod sync_tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::Request;
+    use axum::http::{header, HeaderMap, Request, StatusCode};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use chrono::Duration as ChronoDuration;
     use http_body_util::BodyExt;
+    use models::{format_utc_millis, RemoteNote, ServerStore, SseMessage};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
     async fn json_request(
@@ -1018,11 +256,164 @@ mod sync_tests {
     }
 
     #[tokio::test]
-    async fn health_reports_v031() {
+    async fn proxy_blocks_ssrf_to_metadata_ip() {
         let app = build_test_router(Some("tok"), ServerStore::default());
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/process/proxy",
+            Some("tok"),
+            Some(json!({
+                "endpoint": "http://169.254.169.254/latest/meta-data/",
+                "body": {}
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn proxy_semaphore_returns_429_with_retry_after() {
+        let state = AppState::new_for_test_with_limits(
+            Some("tok".to_string()),
+            ServerStore::default(),
+            2,
+            1,
+            10,
+            update::UpdateService::from_env(),
+        );
+        let _held = state.proxy_semaphore.clone().try_acquire_owned().unwrap();
+        let app = build_test_router_with_state(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/process/proxy")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer tok")
+            .body(Body::from(
+                json!({ "endpoint": "https://api.openai.com/v1/models", "body": {} }).to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+    }
+
+    #[tokio::test]
+    async fn asr_transcribe_requires_auth_and_validates_empty_audio() {
+        let app = build_test_router(Some("tok"), ServerStore::default());
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/asr/transcribe",
+            None,
+            Some(json!({ "audio_base64": "" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/asr/transcribe",
+            Some("tok"),
+            Some(json!({ "audio_base64": "" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn health_reports_v040_detail_status_and_503_on_db_error() {
+        let state = AppState::new_for_test(Some("tok".to_string()), test_store_with_notes());
+        let app = build_test_router_with_state(state.clone());
+
         let (status, body) = json_request(&app, "GET", "/health", None, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["version"], "0.3.1");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["service"], "notelet-server");
+        assert_eq!(body["version"], "0.4.0");
+        assert!(body.get("entity_counts").is_none());
+
+        let (status, detail) = json_request(&app, "GET", "/health?detail=1", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["db_ok"], true);
+        assert_eq!(detail["latest_seq"], 2);
+        assert_eq!(detail["entity_counts"]["note"], 1);
+        assert!(detail.get("uptime_secs").is_some());
+        assert!(detail.get("sse_subscribers").is_some());
+
+        let (st_unauth, _) = json_request(&app, "GET", "/api/status", None, None).await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+        let (st_auth, status_body) =
+            json_request(&app, "GET", "/api/status", Some("tok"), None).await;
+        assert_eq!(st_auth, StatusCode::OK);
+        assert_eq!(status_body["db_ok"], true);
+        assert_eq!(status_body["entity_counts"]["note"], 1);
+
+        // Simulate missing table causing detail health query failure (and ping still passes vs closed)
+        state.db.exec_sql_for_test("DROP TABLE notes;").unwrap();
+        let (st_err, _) = json_request(&app, "GET", "/health?detail=1", None, None).await;
+        assert_eq!(st_err, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn auth_rate_limiter_returns_429_and_resets_on_success() {
+        let state = AppState::new_for_test_with_limits(
+            Some("tok".to_string()),
+            ServerStore::default(),
+            2,
+            8,
+            3,
+            update::UpdateService::from_env(),
+        );
+        let app = build_test_router_with_state(state.clone());
+
+        // 2 failures -> 401, then success resets
+        for _ in 0..2 {
+            let (st, _) = json_request(&app, "GET", "/api/v2/handshake", Some("wrong"), None).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        let (st_ok, _) = json_request(&app, "GET", "/api/v2/handshake", Some("tok"), None).await;
+        assert_eq!(st_ok, StatusCode::OK);
+
+        // 3 consecutive failures -> 401, then 4th is 429 + Retry-After: 60
+        for _ in 0..3 {
+            let (st, _) = json_request(&app, "GET", "/api/v2/handshake", Some("wrong"), None).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v2/handshake")
+            .header("authorization", "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("60")
+        );
+
+        // Raw token without Bearer prefix is rejected
+        let raw_state = AppState::new_for_test(Some("tok".to_string()), ServerStore::default());
+        let raw_app = build_test_router_with_state(raw_state);
+        let raw_req = Request::builder()
+            .method("GET")
+            .uri("/api/v2/handshake")
+            .header("authorization", "tok")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            raw_app.oneshot(raw_req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -1068,7 +459,6 @@ mod sync_tests {
         assert_eq!(store::segment_count(&snap.notes["note-a"].payload), 1);
         assert_eq!(state.db.list_revisions("note-a").unwrap().len(), 0);
 
-        // Explicit allow_clear_segments: true succeeds and control flag is stripped.
         let (status, res) = json_request(
             &app,
             "POST",
@@ -1112,7 +502,6 @@ mod sync_tests {
         let app = build_test_router_with_state(state.clone());
         let initial_seq = state.db.load_snapshot().unwrap().notes["note-a"].sync_seq;
 
-        // Stale timestamp -> conflict, DB untouched
         let (status, res) = json_request(
             &app,
             "POST",
@@ -1141,7 +530,6 @@ mod sync_tests {
             initial_seq
         );
 
-        // Identical timestamp + identical payload (different RFC3339 offset) -> accepted idempotently
         let existing_payload = state.db.load_snapshot().unwrap().notes["note-a"]
             .payload
             .clone();
@@ -1198,6 +586,7 @@ mod sync_tests {
     #[tokio::test]
     async fn delete_records_before_delete_and_restore_recovers_note() {
         let state = AppState::new_for_test(Some("tok".to_string()), test_store_with_notes());
+        let mut sse_rx = state.sse_tx.subscribe();
         let app = build_test_router_with_state(state.clone());
 
         let (status, res) = json_request(
@@ -1219,6 +608,10 @@ mod sync_tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(res["accepted"], json!(["note-a"]));
         let del_seq = state.db.load_snapshot().unwrap().notes["note-a"].sync_seq;
+        assert!(matches!(
+            sse_rx.try_recv().unwrap(),
+            SseMessage::Change { deleted: true, .. }
+        ));
 
         let (status, _) =
             json_request(&app, "GET", "/api/notes/note-a/revisions", None, None).await;
@@ -1274,8 +667,11 @@ mod sync_tests {
         assert!(restored["sync_seq"].as_i64().unwrap() > del_seq);
         assert_eq!(restored["payload"]["segments"].as_array().unwrap().len(), 1);
         assert!(restored["updated_at"].as_str().unwrap().ends_with('Z'));
+        assert!(matches!(
+            sse_rx.try_recv().unwrap(),
+            SseMessage::Change { deleted: false, .. }
+        ));
 
-        // Prior deleted state was also archived
         let revs_after = state.db.list_revisions("note-a").unwrap();
         assert_eq!(revs_after.len(), 2);
         assert_eq!(revs_after[0].reason, "before_restore");
@@ -1294,6 +690,7 @@ mod sync_tests {
                 device_id: "pc".to_string(),
                 payload: json!({ "title": "1" }),
                 sync_seq: 0,
+                version: 1,
             },
         );
         store.notes.insert(
@@ -1305,6 +702,7 @@ mod sync_tests {
                 device_id: "pc".to_string(),
                 payload: json!({ "title": "2" }),
                 sync_seq: 0,
+                version: 1,
             },
         );
         store.notes.insert(
@@ -1316,11 +714,11 @@ mod sync_tests {
                 device_id: "pc".to_string(),
                 payload: json!({ "title": "3" }),
                 sync_seq: 0,
+                version: 1,
             },
         );
         let app = build_test_router(Some("tok"), store);
 
-        // Page 1 with limit=2
         let (status, p1) = json_request(
             &app,
             "POST",
@@ -1336,7 +734,6 @@ mod sync_tests {
         assert_eq!(p1["notes"][0]["id"], "n1");
         assert_eq!(p1["notes"][1]["id"], "n2");
 
-        // Page 2 from seq:2
         let (status, p2) = json_request(
             &app,
             "POST",
@@ -1351,7 +748,6 @@ mod sync_tests {
         assert_eq!(p2["cursor"], "seq:3");
         assert_eq!(p2["notes"][0]["id"], "n3");
 
-        // Legacy mixed timestamp cursor (+00:00 nanos vs Z millis) transitions to seq:
         let (status, legacy) = json_request(
             &app,
             "POST",
@@ -1371,7 +767,6 @@ mod sync_tests {
         assert_eq!(legacy["cursor"], "seq:3");
         assert_eq!(legacy["has_more"], false);
 
-        // Legacy cursor ahead of everything returns empty and transitions to seq:3
         let (status, ahead) = json_request(
             &app,
             "POST",
@@ -1422,6 +817,7 @@ mod sync_tests {
                 device_id: "pc".to_string(),
                 payload: payload.clone(),
                 sync_seq: 0,
+                version: 1,
             },
         );
         let state = AppState::new_for_test(Some("tok".to_string()), store);
@@ -1456,7 +852,7 @@ mod sync_tests {
 
     #[tokio::test]
     async fn get_note_checks_auth_and_existence() {
-        let app = build_router(AppState::new_for_test(
+        let app = routes::build_router(AppState::new_for_test(
             Some("tok".to_string()),
             test_store_with_notes(),
         ));
@@ -1474,9 +870,9 @@ mod sync_tests {
     }
 
     #[tokio::test]
-    async fn sync_chats_merges_with_compare_timestamps_paginates_and_commits_before_memory() {
+    async fn sync_chats_merges_with_compare_timestamps_paginates_and_shares_seq() {
         let state = AppState::new_for_test(Some("tok".to_string()), ServerStore::default());
-        let app = build_router(state.clone());
+        let app = routes::build_router(state.clone());
 
         let (st, _) = json_request(
             &app,
@@ -1488,7 +884,6 @@ mod sync_tests {
         .await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-        // Insert 3 chats + duplicate id resolved by timestamp (+09:00 vs Z)
         let (st, res) = json_request(
             &app,
             "POST",
@@ -1537,8 +932,8 @@ mod sync_tests {
         assert_eq!(page1[0]["payload"]["v"], "newer-jst");
         assert_eq!(page1[1]["id"], "c2");
         let cursor = res["cursor"].as_str().unwrap().to_string();
+        assert_eq!(state.db.max_sync_seq().unwrap(), 3);
 
-        // Delta fetch from cursor returns only c3
         let (st, res2) = json_request(
             &app,
             "POST",
@@ -1554,7 +949,6 @@ mod sync_tests {
         assert_eq!(res2["chats"][0]["deleted"], true);
         let cursor2 = res2["cursor"].as_str().unwrap().to_string();
 
-        // Empty delta preserves cursor
         let (st, res3) = json_request(
             &app,
             "POST",
@@ -1568,7 +962,6 @@ mod sync_tests {
         assert_eq!(res3["cursor"], cursor2);
         assert_eq!(res3["has_more"], false);
 
-        // Stale update ignored; DB failure does NOT mutate memory
         let (st, _) = json_request(
             &app,
             "POST",
@@ -1586,7 +979,10 @@ mod sync_tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(state.store_lock().chats["c1"].payload["v"], "newer-jst");
+        assert_eq!(
+            state.db.load_snapshot().unwrap().chats["c1"].payload["v"],
+            "newer-jst"
+        );
 
         state.db.exec_sql_for_test("DROP TABLE chats;").unwrap();
         let (st, _) = json_request(
@@ -1606,13 +1002,13 @@ mod sync_tests {
         )
         .await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!state.store_lock().chats.contains_key("c4"));
     }
 
     #[tokio::test]
-    async fn presence_enforces_auth_device_match_ttl_and_db_errors() {
+    async fn presence_enforces_auth_conflict_force_ttl_sse_and_db_errors() {
         let state = AppState::new_for_test(Some("tok".to_string()), ServerStore::default());
-        let app = build_router(state.clone());
+        let mut sse_rx = state.sse_tx.subscribe();
+        let app = routes::build_router(state.clone());
 
         let (st, _) = json_request(&app, "GET", "/api/presence", None, None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
@@ -1620,7 +1016,6 @@ mod sync_tests {
         let fresh = format_utc_millis(Utc::now());
         let stale = format_utc_millis(Utc::now() - ChronoDuration::seconds(180));
 
-        // Insert active presence and stale presence
         let (st, _) = json_request(
             &app,
             "POST",
@@ -1635,7 +1030,50 @@ mod sync_tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert!(matches!(
+            sse_rx.try_recv().unwrap(),
+            SseMessage::Presence { action, .. } if action == "upsert"
+        ));
 
+        // Conflict when another device holds active presence and force=false
+        let (st, conflict_body) = json_request(
+            &app,
+            "POST",
+            "/api/presence",
+            Some("tok"),
+            Some(json!({
+                "note_id": "n-active",
+                "device_id": "d2",
+                "device_name": "PC",
+                "heartbeat_at": fresh
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(conflict_body["active_presence"]["device_id"], "d1");
+
+        // Force handover succeeds and emits SSE upsert
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/presence",
+            Some("tok"),
+            Some(json!({
+                "note_id": "n-active",
+                "device_id": "d2",
+                "device_name": "PC",
+                "heartbeat_at": fresh,
+                "force": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(matches!(
+            sse_rx.try_recv().unwrap(),
+            SseMessage::Presence { action, device_id, .. } if action == "upsert" && device_id == "d2"
+        ));
+
+        // Insert stale presence
         let (st, _) = json_request(
             &app,
             "POST",
@@ -1643,15 +1081,15 @@ mod sync_tests {
             Some("tok"),
             Some(json!({
                 "note_id": "n-stale",
-                "device_id": "d2",
+                "device_id": "d3",
                 "device_name": "OldPC",
                 "heartbeat_at": stale
             })),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        let _ = sse_rx.try_recv();
 
-        // GET /api/presence purges stale record from memory and SQLite
         let (st, res) = json_request(&app, "GET", "/api/presence", Some("tok"), None).await;
         assert_eq!(st, StatusCode::OK);
         let list = res["presences"].as_array().unwrap();
@@ -1674,9 +1112,28 @@ mod sync_tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert!(state.store_lock().presences.contains_key("n-active"));
+        assert!(state
+            .db
+            .load_snapshot()
+            .unwrap()
+            .presences
+            .contains_key("n-active"));
 
-        // DB failure on upsert/delete returns 500 and leaves memory consistent
+        // Owner delete emits SSE delete
+        let (st, _) = json_request(
+            &app,
+            "DELETE",
+            "/api/presence?note_id=n-active&device_id=d2",
+            Some("tok"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(matches!(
+            sse_rx.try_recv().unwrap(),
+            SseMessage::Presence { action, note_id, .. } if action == "delete" && note_id == "n-active"
+        ));
+
         state.db.exec_sql_for_test("DROP TABLE presences;").unwrap();
         let (st, _) = json_request(
             &app,
@@ -1692,37 +1149,309 @@ mod sync_tests {
         )
         .await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!state.store_lock().presences.contains_key("n-fail"));
 
         let (st, _) = json_request(
             &app,
             "DELETE",
-            "/api/presence?note_id=n-active&device_id=d1",
+            "/api/presence?note_id=n-active&device_id=d2",
             Some("tok"),
             None,
         )
         .await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(state.store_lock().presences.contains_key("n-active"));
+    }
+
+    #[tokio::test]
+    async fn v2_handshake_unified_sync_conflicts_idempotency_skew_and_devices() {
+        let state = AppState::new_for_test(Some("tok".to_string()), test_store_with_notes());
+        let app = build_test_router_with_state(state.clone());
+
+        let (st, _) = json_request(&app, "GET", "/api/v2/handshake", None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, hs) = json_request(&app, "GET", "/api/v2/handshake", Some("tok"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hs["protocol_version"], 2);
+        assert_eq!(hs["server_version"], "0.4.0");
+        assert_eq!(hs["auth_required"], true);
+        assert_eq!(hs["entity_counts"]["note"], 1);
+        assert_eq!(hs["entity_counts"]["folder"], 0);
+        let features = hs["features"].as_array().unwrap();
+        assert!(features.iter().any(|f| f == "sse"));
+        assert!(features.iter().any(|f| f == "presence_conflict"));
+
+        // Push all 5 unified entity types with skewed client clock (-10 min)
+        let skewed_ts = format_utc_millis(Utc::now() - ChronoDuration::minutes(10));
+        let (st, sync1) = json_request(
+            &app,
+            "POST",
+            "/api/v2/sync",
+            Some("tok"),
+            Some(json!({
+                "device_id": "android-1",
+                "device_name": "Notelet Android",
+                "platform": "android",
+                "app_version": "0.36.0",
+                "since_seq": 0,
+                "limit": 200,
+                "changes": [
+                    {
+                        "entity_type": "note",
+                        "id": "n-v2",
+                        "base_version": 0,
+                        "idempotency_key": "idem-note-1",
+                        "deleted": false,
+                        "updated_at": skewed_ts,
+                        "payload": { "id": "n-v2", "title": "V2 Note", "segments": [{ "text": "alpha" }] }
+                    },
+                    {
+                        "entity_type": "chat",
+                        "id": "c-v2",
+                        "base_version": 0,
+                        "deleted": false,
+                        "updated_at": skewed_ts,
+                        "payload": { "kind": "main", "messages": [{ "text": "hi" }] }
+                    },
+                    {
+                        "entity_type": "folder",
+                        "id": "f-v2",
+                        "base_version": 0,
+                        "deleted": false,
+                        "updated_at": skewed_ts,
+                        "payload": { "name": "University" }
+                    },
+                    {
+                        "entity_type": "recipe",
+                        "id": "r-v2",
+                        "base_version": 0,
+                        "deleted": false,
+                        "updated_at": skewed_ts,
+                        "payload": { "name": "Lecture Summary" }
+                    },
+                    {
+                        "entity_type": "dictionary",
+                        "id": "d-v2",
+                        "base_version": 0,
+                        "deleted": false,
+                        "updated_at": skewed_ts,
+                        "payload": { "term": "国際関係論" }
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(sync1["accepted"].as_array().unwrap().len(), 5);
+        assert_eq!(sync1["conflicts"], json!([]));
+        assert_eq!(sync1["failed"], json!([]));
+        let seq_after_create = sync1["latest_seq"].as_i64().unwrap();
+        assert_eq!(sync1["next_seq"], seq_after_create);
+
+        // Even with -10 min skewed clock, pulling from seq_after_create - 5 returns items strictly by server_seq!
+        let (st, pull_skew) = json_request(
+            &app,
+            "POST",
+            "/api/v2/sync",
+            Some("tok"),
+            Some(json!({
+                "device_id": "pc-1",
+                "device_name": "Notelet Windows",
+                "platform": "windows",
+                "app_version": "0.36.0",
+                "since_seq": seq_after_create - 2,
+                "limit": 1,
+                "changes": []
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pull_skew["has_more"], true);
+        assert_eq!(pull_skew["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(pull_skew["changes"][0]["id"], "r-v2");
+        assert_eq!(pull_skew["next_seq"], seq_after_create - 1);
+
+        // Idempotency key replay returns exact prior accepted without bumping version/seq
+        let (st, replay) = json_request(
+            &app,
+            "POST",
+            "/api/v2/sync",
+            Some("tok"),
+            Some(json!({
+                "device_id": "android-1",
+                "since_seq": seq_after_create,
+                "changes": [{
+                    "entity_type": "note",
+                    "id": "n-v2",
+                    "base_version": 0,
+                    "idempotency_key": "idem-note-1",
+                    "deleted": false,
+                    "updated_at": skewed_ts,
+                    "payload": { "id": "n-v2", "title": "SHOULD NOT APPLY", "segments": [] }
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(replay["accepted"][0]["version"], 1);
+        assert_eq!(replay["latest_seq"], seq_after_create);
+
+        // Optimistic lock mismatch vs idempotent identical content
+        let (st, mismatch) = json_request(
+            &app,
+            "POST",
+            "/api/v2/sync",
+            Some("tok"),
+            Some(json!({
+                "device_id": "pc-1",
+                "since_seq": seq_after_create,
+                "changes": [
+                    {
+                        "entity_type": "note",
+                        "id": "n-v2",
+                        "base_version": 99,
+                        "deleted": false,
+                        "updated_at": format_utc_millis(Utc::now()),
+                        "payload": { "id": "n-v2", "title": "Conflict", "segments": [{ "text": "beta" }] }
+                    },
+                    {
+                        "entity_type": "note",
+                        "id": "n-v2",
+                        "base_version": 99,
+                        "deleted": false,
+                        "updated_at": format_utc_millis(Utc::now()),
+                        "payload": { "id": "n-v2", "title": "V2 Note", "segments": [{ "text": "alpha" }] }
+                    },
+                    {
+                        "entity_type": "note",
+                        "id": "n-v2",
+                        "base_version": 1,
+                        "deleted": false,
+                        "updated_at": format_utc_millis(Utc::now()),
+                        "payload": { "id": "n-v2", "title": "Clear attempt", "segments": [] }
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mismatch["accepted"].as_array().unwrap().len(), 1);
+        assert_eq!(mismatch["accepted"][0]["version"], 1);
+        let conflicts = mismatch["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(conflicts[0]["reason"], "version_mismatch");
+        assert_eq!(conflicts[0]["server_version"], 1);
+        assert_eq!(conflicts[1]["reason"], "empty_segments_overwrite");
+
+        // Devices list includes android-1 and pc-1
+        let (st, dev_res) = json_request(&app, "GET", "/api/v2/devices", Some("tok"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let devices = dev_res["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 2);
+
+        // Handshake counts reflect all unified entities
+        let (_, hs2) = json_request(&app, "GET", "/api/v2/handshake", Some("tok"), None).await;
+        assert_eq!(hs2["entity_counts"]["note"], 2);
+        assert_eq!(hs2["entity_counts"]["chat"], 1);
+        assert_eq!(hs2["entity_counts"]["folder"], 1);
+        assert_eq!(hs2["entity_counts"]["recipe"], 1);
+        assert_eq!(hs2["entity_counts"]["dictionary"], 1);
+    }
+
+    #[tokio::test]
+    async fn v2_events_sse_requires_bearer_header_and_streams_connected_change_and_presence() {
+        let state = AppState::new_for_test(Some("tok".to_string()), test_store_with_notes());
+        let app = build_test_router_with_state(state.clone());
+
+        // URL query token must NOT authenticate SSE
+        let query_req = Request::builder()
+            .method("GET")
+            .uri("/api/v2/events?token=tok")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(query_req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let mut resp = client
+            .get(format!("http://{addr}/api/v2/events"))
+            .header("authorization", "Bearer tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("text/event-stream"));
+
+        // Publish one change and one presence event after connecting
+        let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(3), resp.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        assert!(first_text.contains("event: connected"));
+        assert!(first_text.contains("\"server_version\":\"0.4.0\""));
+
+        state.publish_sse(SseMessage::Change {
+            latest_seq: 42,
+            entity_type: "note".to_string(),
+            entity_id: "n-sse".to_string(),
+            version: 2,
+            deleted: false,
+        });
+        state.publish_sse(SseMessage::Presence {
+            action: "upsert".to_string(),
+            note_id: "n-sse".to_string(),
+            device_id: "d1".to_string(),
+            device_name: "Phone".to_string(),
+            heartbeat_at: format_utc_millis(Utc::now()),
+        });
+
+        let mut collected = String::new();
+        for _ in 0..4 {
+            if collected.contains("event: change") && collected.contains("event: presence") {
+                break;
+            }
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), resp.chunk())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            collected.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(collected.contains("event: change"));
+        assert!(collected.contains("\"entity_id\":\"n-sse\""));
+        assert!(collected.contains("event: presence"));
+        assert!(collected.contains("\"action\":\"upsert\""));
     }
 
     #[tokio::test]
     async fn update_check_enforces_auth_disabled_mode_and_sends_user_agent() {
-        // Disabled mode
-        let disabled_state = Arc::new(AppState {
-            db: store::SqliteStore::open_in_memory().unwrap(),
-            proxy_allow_hosts: security::load_allow_hosts_from_env(),
-            token: Some("tok".to_string()),
-            store: Mutex::new(ServerStore::default()),
-            http_client: build_http_client(),
-            presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
-            update: update::UpdateService::new_for_test(
+        let disabled_state = AppState::new_for_test_with_limits(
+            Some("tok".to_string()),
+            ServerStore::default(),
+            2,
+            8,
+            10,
+            update::UpdateService::new_for_test(
                 "http://127.0.0.1:1".to_string(),
                 "example/repo".to_string(),
                 false,
             ),
-        });
-        let app = build_router(disabled_state);
+        );
+        let app = routes::build_router(disabled_state);
         let (st, _) = json_request(&app, "GET", "/api/update/check", None, None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         let (st, body) = json_request(&app, "GET", "/api/update/check", Some("tok"), None).await;
@@ -1730,7 +1459,6 @@ mod sync_tests {
         assert_eq!(body["update_available"], false);
         assert_eq!(body["error"], "update check disabled");
 
-        // Mock GitHub API verifying User-Agent header and SemVer comparison
         let captured_ua = Arc::new(Mutex::new(String::new()));
         let ua_clone = captured_ua.clone();
         let mock_app = Router::new().route(
@@ -1745,11 +1473,11 @@ mod sync_tests {
                         .to_string();
                     *ua_clone.lock().unwrap() = ua;
                     Json(json!({
-                        "tag_name": "v0.4.0-rc.1",
-                        "html_url": "https://github.com/example/repo/releases/tag/v0.4.0-rc.1",
+                        "tag_name": "v0.5.0-rc.1",
+                        "html_url": "https://github.com/example/repo/releases/tag/v0.5.0-rc.1",
                         "assets": [{
                             "name": "Notelet-Server_windows_x64.exe",
-                            "browser_download_url": "https://github.com/example/repo/releases/download/v0.4.0-rc.1/Notelet-Server_windows_x64.exe"
+                            "browser_download_url": "https://github.com/example/repo/releases/download/v0.5.0-rc.1/Notelet-Server_windows_x64.exe"
                         }]
                     }))
                 }
@@ -1761,26 +1489,25 @@ mod sync_tests {
             let _ = axum::serve(listener, mock_app).await;
         });
 
-        let mock_state = Arc::new(AppState {
-            db: store::SqliteStore::open_in_memory().unwrap(),
-            proxy_allow_hosts: security::load_allow_hosts_from_env(),
-            token: Some("tok".to_string()),
-            store: Mutex::new(ServerStore::default()),
-            http_client: build_http_client(),
-            presence_ttl_secs: DEFAULT_PRESENCE_TTL_SECS,
-            update: update::UpdateService::new_for_test(
+        let mock_state = AppState::new_for_test_with_limits(
+            Some("tok".to_string()),
+            ServerStore::default(),
+            2,
+            8,
+            10,
+            update::UpdateService::new_for_test(
                 format!("http://127.0.0.1:{port}"),
                 "example/repo".to_string(),
                 true,
             ),
-        });
-        let app2 = build_router(mock_state);
+        );
+        let app2 = routes::build_router(mock_state);
         let (st, body) = json_request(&app2, "GET", "/api/update/check", Some("tok"), None).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(body["current_version"], "0.3.1");
-        assert_eq!(body["latest_version"], "0.4.0-rc.1");
+        assert_eq!(body["current_version"], "0.4.0");
+        assert_eq!(body["latest_version"], "0.5.0-rc.1");
         assert_eq!(body["update_available"], true);
-        assert_eq!(*captured_ua.lock().unwrap(), "Notelet-Server/0.3.1");
+        assert_eq!(*captured_ua.lock().unwrap(), "Notelet-Server/0.4.0");
     }
 
     #[tokio::test]
@@ -1806,7 +1533,7 @@ mod sync_tests {
             let _ = axum::serve(listener, mock_app).await;
         });
 
-        let app = build_router(AppState::new_for_test(
+        let app = routes::build_router(AppState::new_for_test(
             Some("tok".to_string()),
             ServerStore::default(),
         ));

@@ -1,25 +1,23 @@
-use crate::{
-    compare_timestamps,
-    store::{NoteMutateError, NoteMutationOutcome},
-    AppState, RemoteChatRecord, RemoteNote, ServerStore,
-};
-use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
+use crate::models::strip_html_to_plain_text;
+use crate::state::{ApiError, AppState, PeerIp};
+use crate::store::{NoteMutateError, NoteMutationOutcome};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+const RESOURCES_PAGE_SIZE: usize = 50;
 
 pub async fn handle_mcp(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
+) -> Result<Response, ApiError> {
+    state.check_auth(&headers, &peer_ip)?;
 
     let Some(id) = body.get("id").cloned() else {
         return Ok(StatusCode::ACCEPTED.into_response());
@@ -48,14 +46,8 @@ fn dispatch(method: &str, params: &Value, id: Value, state: &Arc<AppState>) -> V
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => handle_tools_call(params, state),
-        "resources/list" => {
-            let guard = state.store_lock();
-            list_resources(params, &guard)
-        }
-        "resources/read" => {
-            let guard = state.store_lock();
-            handle_resources_read(params, &guard)
-        }
+        "resources/list" => list_resources(params, state),
+        "resources/read" => handle_resources_read(params, state),
         _ => Err(json!({
             "code": -32601,
             "message": format!("Method not found: {method}"),
@@ -177,6 +169,13 @@ fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+fn internal_rpc_error(message: String) -> Value {
+    json!({
+        "code": -32603,
+        "message": message,
+    })
+}
+
 fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Value> {
     let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let args = params
@@ -189,15 +188,11 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
         "list_recent_notes" => {
             let limit = clamp_limit(arg_number(&args, "limit"), 20);
             let folder = arg_folder(&args);
-            let store = state.store_lock();
-            let notes = active_notes_sorted(&store);
-            let filtered: Vec<&Value> = notes
-                .iter()
-                .map(|(_, p)| p)
-                .filter(|p| folder_matches(p, folder.as_deref()))
-                .take(limit)
-                .collect();
-            let items: Vec<Value> = filtered.iter().map(|p| note_list_item(p)).collect();
+            let (notes, _) = state
+                .db
+                .list_active_notes_for_mcp(folder.as_deref(), 0, limit)
+                .map_err(internal_rpc_error)?;
+            let items: Vec<Value> = notes.iter().map(|n| note_list_item(&n.payload)).collect();
             Ok(tool_text_result(
                 &serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into()),
             ))
@@ -207,18 +202,17 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                 .get("query")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .trim()
-                .to_lowercase();
+                .trim();
             let limit = clamp_limit(arg_number(&args, "limit"), 10);
             let folder = arg_folder(&args);
-            let store = state.store_lock();
-            let matches: Vec<Value> = active_notes_sorted(&store)
+            let notes = state
+                .db
+                .search_notes_for_mcp(q, folder.as_deref(), limit)
+                .map_err(internal_rpc_error)?;
+            let matches: Vec<Value> = notes
                 .iter()
-                .map(|(_, p)| p)
-                .filter(|p| folder_matches(p, folder.as_deref()))
-                .filter(|p| search_matches(p, &q))
-                .take(limit)
-                .map(|p| {
+                .map(|n| {
+                    let p = &n.payload;
                     let summary = str_field(p, "summary");
                     json!({
                         "id": str_field(p, "id"),
@@ -234,18 +228,23 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
         }
         "get_note" => {
             let note_id = arg_note_id(&args).unwrap_or_default();
-            let store = state.store_lock();
-            let Some(payload) = find_note_payload(&store, &note_id) else {
+            let note = state
+                .db
+                .get_active_note(&note_id)
+                .map_err(internal_rpc_error)?;
+            let Some(note) = note else {
                 return Ok(json!({
                     "isError": true,
                     "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
                 }));
             };
-            Ok(tool_text_result(&format_note_full(&payload)))
+            Ok(tool_text_result(&format_note_full(&note.payload)))
         }
         "list_folders" => {
-            let store = state.store_lock();
-            let folders = collect_folders(&store);
+            let folders = state
+                .db
+                .list_folders_for_mcp()
+                .map_err(internal_rpc_error)?;
             Ok(tool_text_result(
                 &serde_json::to_string_pretty(&folders).unwrap_or_else(|_| "[]".into()),
             ))
@@ -256,13 +255,13 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let store = state.store_lock();
-            let items: Vec<Value> = active_chats_sorted(&store)
+                .filter(|s| !s.is_empty());
+            let chats = state
+                .db
+                .list_active_chats_for_mcp(kind_filter, limit)
+                .map_err(internal_rpc_error)?;
+            let items: Vec<Value> = chats
                 .into_iter()
-                .filter(|c| kind_filter.as_deref().map(|k| c.kind == k).unwrap_or(true))
-                .take(limit)
                 .map(|c| {
                     json!({
                         "id": c.id,
@@ -281,20 +280,14 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                 .get("query")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .trim()
-                .to_lowercase();
+                .trim();
             let limit = clamp_limit(arg_number(&args, "limit"), 10);
-            let store = state.store_lock();
-            let matches: Vec<Value> = active_chats_sorted(&store)
+            let chats = state
+                .db
+                .search_chats_for_mcp(q, limit)
+                .map_err(internal_rpc_error)?;
+            let matches: Vec<Value> = chats
                 .into_iter()
-                .filter(|c| {
-                    if q.is_empty() {
-                        return true;
-                    }
-                    let hay = format!("{} {} {}", c.id, c.kind, c.payload).to_lowercase();
-                    hay.contains(&q)
-                })
-                .take(limit)
                 .map(|c| {
                     json!({
                         "id": c.id,
@@ -346,10 +339,9 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                     "ノート {} のメモを更新しました。",
                     stored.id
                 ))),
-                Ok(Some(NoteMutationOutcome::Conflict(conflict))) => Err(json!({
-                    "code": -32603,
-                    "message": format!("更新が競合しました: {}", conflict.reason),
-                })),
+                Ok(Some(NoteMutationOutcome::Conflict(conflict))) => Err(internal_rpc_error(
+                    format!("更新が競合しました: {}", conflict.reason),
+                )),
                 Ok(None) => Ok(json!({
                     "isError": true,
                     "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
@@ -358,7 +350,7 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                     "isError": true,
                     "content": [{ "type": "text", "text": msg }],
                 })),
-                Err(NoteMutateError::Internal(e)) => Err(json!({ "code": -32603, "message": e })),
+                Err(NoteMutateError::Internal(e)) => Err(internal_rpc_error(e)),
             }
         }
         "update_note_tags" => {
@@ -404,10 +396,9 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                     stored.id,
                     tags.join(", ")
                 ))),
-                Ok(Some(NoteMutationOutcome::Conflict(conflict))) => Err(json!({
-                    "code": -32603,
-                    "message": format!("更新が競合しました: {}", conflict.reason),
-                })),
+                Ok(Some(NoteMutationOutcome::Conflict(conflict))) => Err(internal_rpc_error(
+                    format!("更新が競合しました: {}", conflict.reason),
+                )),
                 Ok(None) => Ok(json!({
                     "isError": true,
                     "content": [{ "type": "text", "text": format!("ノートが見つかりません: {note_id}") }],
@@ -416,7 +407,7 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
                     "isError": true,
                     "content": [{ "type": "text", "text": msg }],
                 })),
-                Err(NoteMutateError::Internal(e)) => Err(json!({ "code": -32603, "message": e })),
+                Err(NoteMutateError::Internal(e)) => Err(internal_rpc_error(e)),
             }
         }
         _ => Err(json!({
@@ -426,10 +417,14 @@ fn handle_tools_call(params: &Value, state: &Arc<AppState>) -> Result<Value, Val
     }
 }
 
-fn handle_resources_read(params: &Value, store: &ServerStore) -> Result<Value, Value> {
+fn handle_resources_read(params: &Value, state: &Arc<AppState>) -> Result<Value, Value> {
     let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
     let note_id = uri.strip_prefix("notelet://note/").unwrap_or("");
-    let Some(payload) = find_note_payload(store, note_id) else {
+    let note = state
+        .db
+        .get_active_note(note_id)
+        .map_err(internal_rpc_error)?;
+    let Some(note) = note else {
         return Err(json!({
             "code": -32002,
             "message": format!("Resource not found: {uri}"),
@@ -439,14 +434,12 @@ fn handle_resources_read(params: &Value, store: &ServerStore) -> Result<Value, V
         "contents": [{
             "uri": uri,
             "mimeType": "text/markdown",
-            "text": format_note_full(&payload),
+            "text": format_note_full(&note.payload),
         }],
     }))
 }
 
-const RESOURCES_PAGE_SIZE: usize = 50;
-
-fn list_resources(params: &Value, store: &ServerStore) -> Result<Value, Value> {
+fn list_resources(params: &Value, state: &Arc<AppState>) -> Result<Value, Value> {
     let offset = match params.get("cursor").and_then(|v| v.as_str()).map(str::trim) {
         Some(raw) if !raw.is_empty() => {
             let num_str = raw.strip_prefix("offset:").unwrap_or(raw);
@@ -459,15 +452,15 @@ fn list_resources(params: &Value, store: &ServerStore) -> Result<Value, Value> {
         }
         _ => 0,
     };
-    let all = active_notes_sorted(store);
-    let total = all.len();
-    let resources: Vec<Value> = all
+    let (notes, total) = state
+        .db
+        .list_active_notes_for_mcp(None, offset, RESOURCES_PAGE_SIZE)
+        .map_err(internal_rpc_error)?;
+    let resources: Vec<Value> = notes
         .into_iter()
-        .skip(offset)
-        .take(RESOURCES_PAGE_SIZE)
-        .map(|(_, p)| {
-            let id = str_field(&p, "id");
-            let title = str_field(&p, "title");
+        .map(|n| {
+            let id = str_field(&n.payload, "id");
+            let title = str_field(&n.payload, "title");
             json!({
                 "uri": format!("notelet://note/{id}"),
                 "name": if title.is_empty() { "無題のノート" } else { title.as_str() },
@@ -487,51 +480,6 @@ fn tool_text_result(text: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }],
     })
-}
-
-fn active_chats_sorted(store: &ServerStore) -> Vec<RemoteChatRecord> {
-    let mut items: Vec<RemoteChatRecord> = store
-        .chats
-        .values()
-        .filter(|c| !c.deleted)
-        .cloned()
-        .collect();
-    items.sort_by(|a, b| {
-        compare_timestamps(&b.updated_at, &a.updated_at).then_with(|| a.id.cmp(&b.id))
-    });
-    items
-}
-
-fn active_notes_sorted(store: &ServerStore) -> Vec<(RemoteNote, Value)> {
-    let mut items: Vec<(RemoteNote, Value)> = store
-        .notes
-        .values()
-        .filter(|n| !n.deleted)
-        .map(|n| (n.clone(), n.payload.clone()))
-        .collect();
-    items.sort_by(|a, b| {
-        let ka = sort_key(&a.1, &a.0.updated_at);
-        let kb = sort_key(&b.1, &b.0.updated_at);
-        compare_timestamps(&kb, &ka).then_with(|| a.0.id.cmp(&b.0.id))
-    });
-    items
-}
-
-fn sort_key(payload: &Value, updated_at: &str) -> String {
-    let created = str_field(payload, "created_at");
-    if !created.is_empty() {
-        created
-    } else {
-        updated_at.to_string()
-    }
-}
-
-fn find_note_payload(store: &ServerStore, note_id: &str) -> Option<Value> {
-    store
-        .notes
-        .get(note_id)
-        .filter(|n| !n.deleted)
-        .map(|n| n.payload.clone())
 }
 
 fn arg_number(args: &Map<String, Value>, key: &str) -> Option<f64> {
@@ -556,13 +504,6 @@ fn arg_note_id(args: &Map<String, Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn folder_matches(payload: &Value, folder: Option<&str>) -> bool {
-    let Some(folder) = folder else {
-        return true;
-    };
-    str_field(payload, "folder_id") == folder
-}
-
 fn clamp_limit(value: Option<f64>, fallback: usize) -> usize {
     let n = value.unwrap_or(fallback as f64);
     if !n.is_finite() || n <= 0.0 {
@@ -578,73 +519,6 @@ fn str_field(v: &Value, key: &str) -> String {
         .to_string()
 }
 
-fn search_matches(payload: &Value, q: &str) -> bool {
-    if q.is_empty() {
-        return true;
-    }
-    let mut haystack = String::new();
-    haystack.push_str(&str_field(payload, "title"));
-    haystack.push('\n');
-    haystack.push_str(&str_field(payload, "summary"));
-    haystack.push('\n');
-    haystack.push_str(&strip_html_to_plain_text(&str_field(
-        payload,
-        "manual_notes",
-    )));
-    for tag in payload
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-    {
-        if let Some(s) = tag.as_str() {
-            haystack.push('\n');
-            haystack.push_str(s);
-        }
-    }
-    for d in payload
-        .get("decisions")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-    {
-        if let Some(s) = d.as_str() {
-            haystack.push('\n');
-            haystack.push_str(s);
-        }
-    }
-    if let Some(items) = payload.get("action_items").and_then(|v| v.as_array()) {
-        for item in items {
-            let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let assignee = item.get("assignee").and_then(|v| v.as_str()).unwrap_or("");
-            haystack.push('\n');
-            haystack.push_str(text);
-            haystack.push(' ');
-            haystack.push_str(assignee);
-        }
-    }
-    for p in payload
-        .get("participants")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-    {
-        if let Some(s) = p.as_str() {
-            haystack.push('\n');
-            haystack.push_str(s);
-        }
-    }
-    if let Some(segs) = payload.get("segments").and_then(|v| v.as_array()) {
-        for seg in segs {
-            if let Some(text) = seg.get("text").and_then(|v| v.as_str()) {
-                haystack.push('\n');
-                haystack.push_str(text);
-            }
-        }
-    }
-    haystack.to_lowercase().contains(q)
-}
-
 fn note_list_item(payload: &Value) -> Value {
     let segments = payload.get("segments").and_then(|v| v.as_array());
     json!({
@@ -657,26 +531,6 @@ fn note_list_item(payload: &Value) -> Value {
         "has_summary": !str_field(payload, "summary").is_empty(),
         "segment_count": segments.map(|s| s.len()).unwrap_or(0),
     })
-}
-
-fn collect_folders(store: &ServerStore) -> Vec<Value> {
-    let mut seen = std::collections::BTreeMap::<String, String>::new();
-    for n in store.notes.values().filter(|n| !n.deleted) {
-        let folder_id = str_field(&n.payload, "folder_id");
-        if folder_id.is_empty() {
-            continue;
-        }
-        let name = str_field(&n.payload, "folder_name");
-        let display = if name.is_empty() {
-            folder_id.clone()
-        } else {
-            name
-        };
-        seen.entry(folder_id).or_insert(display);
-    }
-    seen.into_iter()
-        .map(|(id, name)| json!({ "id": id, "name": name }))
-        .collect()
 }
 
 fn looks_like_html(raw: &str) -> bool {
@@ -758,55 +612,6 @@ fn append_memo_safely(prev: &str, memo: &str) -> String {
     } else {
         format!("{prev}\n{memo}")
     }
-}
-
-fn strip_html_to_plain_text(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-    if !raw.contains('<') && !raw.contains('&') {
-        return raw.to_string();
-    }
-    let mut out = raw.to_string();
-    for (from, to) in [
-        ("<br>", "\n"),
-        ("<br/>", "\n"),
-        ("<br />", "\n"),
-        ("</p>", "\n"),
-        ("</div>", "\n"),
-        ("</li>", "\n"),
-    ] {
-        out = out.replace(from, to);
-    }
-    let mut plain = String::new();
-    let mut in_tag = false;
-    for ch in out.chars() {
-        if ch == '<' {
-            in_tag = true;
-            continue;
-        }
-        if ch == '>' {
-            in_tag = false;
-            continue;
-        }
-        if !in_tag {
-            plain.push(ch);
-        }
-    }
-    for (from, to) in [
-        ("&nbsp;", " "),
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-        ("&quot;", "\""),
-        ("&#39;", "'"),
-        ("&amp;", "&"),
-    ] {
-        plain = plain.replace(from, to);
-    }
-    while plain.contains("\n\n\n") {
-        plain = plain.replace("\n\n\n", "\n\n");
-    }
-    plain.trim().to_string()
 }
 
 fn format_note_full(note: &Value) -> String {
@@ -899,6 +704,8 @@ fn join_str_array(value: Option<&Value>, empty_label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{RemoteChatRecord, RemoteNote, ServerStore, SseMessage};
+    use crate::routes::build_router;
     use crate::{build_test_router, test_store_with_notes};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -1021,7 +828,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_tools_call_search() {
+    async fn mcp_tools_call_search_supports_fts5_and_cjk_fallback() {
         let app = build_test_router(None, test_store_with_notes());
         let (status, body) = mcp_post(
             &app,
@@ -1030,6 +837,21 @@ mod tests {
                 "id":1,
                 "method":"tools/call",
                 "params":{"name":"search_notes","arguments":{"query":"キーワード"}}
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("note-a"));
+
+        let (status, body) = mcp_post(
+            &app,
+            json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{"name":"search_notes","arguments":{"query":"hello"}}
             }),
             None,
         )
@@ -1118,6 +940,8 @@ mod tests {
                 updated_at: "2025-01-03T00:00:00Z".to_string(),
                 deleted: false,
                 payload: json!({ "messages": [{ "role": "user", "text": "会議の要点" }] }),
+                version: 1,
+                server_seq: 0,
             },
         );
         let app = build_test_router(None, store);
@@ -1181,8 +1005,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_mutations_bump_sync_seq_record_revisions_and_emit_utc_millis() {
+    async fn mcp_mutations_bump_sync_seq_version_fts_sse_and_revisions() {
         let state = AppState::new_for_test(None, test_store_with_notes());
+        let mut sse_rx = state.sse_tx.subscribe();
         let initial_seq = state.db.load_snapshot().unwrap().notes["note-a"].sync_seq;
         let app = crate::build_test_router_with_state(state.clone());
 
@@ -1200,8 +1025,25 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let after_memo = state.db.load_snapshot().unwrap().notes["note-a"].clone();
         assert_eq!(after_memo.sync_seq, initial_seq + 1);
+        assert_eq!(after_memo.version, 2);
         assert!(after_memo.updated_at.ends_with('Z'));
-        assert_eq!(after_memo.updated_at.len(), 24); // YYYY-MM-DDTHH:MM:SS.mmmZ
+        assert_eq!(after_memo.updated_at.len(), 24);
+        match sse_rx.try_recv().unwrap() {
+            SseMessage::Change {
+                latest_seq,
+                entity_type,
+                entity_id,
+                version,
+                deleted,
+            } => {
+                assert_eq!(latest_seq, initial_seq + 1);
+                assert_eq!(entity_type, "note");
+                assert_eq!(entity_id, "note-a");
+                assert_eq!(version, 2);
+                assert!(!deleted);
+            }
+            _ => panic!("expected SSE change event"),
+        }
 
         let (st, _) = mcp_post(
             &app,
@@ -1209,7 +1051,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": { "name": "update_note_tags", "arguments": { "note_id": "note-a", "tags": ["t1"] } }
+                "params": { "name": "update_note_tags", "arguments": { "note_id": "note-a", "tags": ["t1", "ftskey"] } }
             }),
             None,
         )
@@ -1217,8 +1059,16 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let after_tags = state.db.load_snapshot().unwrap().notes["note-a"].clone();
         assert_eq!(after_tags.sync_seq, initial_seq + 2);
+        assert_eq!(after_tags.version, 3);
         assert!(after_tags.updated_at.ends_with('Z'));
         assert_eq!(after_tags.updated_at.len(), 24);
+
+        // Updated tags and memo are immediately searchable via SQLite FTS5 / LIKE
+        let hits = state.db.search_notes_for_mcp("ftskey", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "note-a");
+        let memo_hits = state.db.search_notes_for_mcp("メモ1", None, 10).unwrap();
+        assert_eq!(memo_hits.len(), 1);
 
         let revs = state.db.list_revisions("note-a").unwrap();
         assert_eq!(revs.len(), 2);
@@ -1257,10 +1107,11 @@ mod tests {
                     "manual_notes": "<p>既存メモ</p>"
                 }),
                 sync_seq: 0,
+                version: 1,
             },
         );
         let state = AppState::new_for_test(None, store);
-        let app = crate::build_router(state.clone());
+        let app = build_router(state.clone());
 
         let (st, res) = mcp_post(
             &app,
@@ -1306,9 +1157,8 @@ mod tests {
     #[tokio::test]
     async fn mcp_update_tags_validates_array_and_schemas_include_id_alias() {
         let state = AppState::new_for_test(None, test_store_with_notes());
-        let app = crate::build_router(state.clone());
+        let app = build_router(state.clone());
 
-        // tools/list schemas expose `id` alias on both write tools
         let (_, list_res) = mcp_post(
             &app,
             json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
@@ -1321,7 +1171,6 @@ mod tests {
             assert!(tool["inputSchema"]["properties"].get("id").is_some());
         }
 
-        // missing tags -> isError: true, existing tags preserved
         let (_, res) = mcp_post(
             &app,
             json!({
@@ -1339,7 +1188,6 @@ mod tests {
             json!(["sync"])
         );
 
-        // non-array tags -> isError: true
         let (_, res) = mcp_post(
             &app,
             json!({
@@ -1353,7 +1201,6 @@ mod tests {
         .await;
         assert_eq!(res["result"]["isError"], true);
 
-        // non-string element -> isError: true
         let (_, res) = mcp_post(
             &app,
             json!({
@@ -1371,7 +1218,6 @@ mod tests {
             json!(["sync"])
         );
 
-        // explicit empty array clears tags
         let (_, res) = mcp_post(
             &app,
             json!({
@@ -1402,11 +1248,12 @@ mod tests {
                 device_id: "pc".to_string(),
                 payload: Value::Null,
                 sync_seq: 0,
+                version: 1,
             },
         );
         let state = AppState::new_for_test(None, store);
         let initial_seq = state.db.load_snapshot().unwrap().notes["bad-obj"].sync_seq;
-        let app = crate::build_router(state.clone());
+        let app = build_router(state.clone());
 
         let (_, memo_res) = mcp_post(
             &app,
@@ -1453,6 +1300,7 @@ mod tests {
                     device_id: "pc".to_string(),
                     payload: json!({ "id": id, "title": format!("Note {i}") }),
                     sync_seq: 0,
+                    version: 1,
                 },
             );
         }
