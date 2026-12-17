@@ -28,6 +28,14 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+pub fn default_allow_hosts() -> Vec<String> {
+    DEFAULT_PROXY_ALLOW_HOSTS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+#[cfg(test)]
 pub fn load_allow_hosts_from_env() -> Vec<String> {
     match std::env::var("NOTELET_SERVER_PROXY_ALLOW_HOSTS") {
         Ok(raw) if !raw.trim().is_empty() => raw
@@ -35,10 +43,7 @@ pub fn load_allow_hosts_from_env() -> Vec<String> {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect(),
-        _ => DEFAULT_PROXY_ALLOW_HOSTS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+        _ => default_allow_hosts(),
     }
 }
 

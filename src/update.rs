@@ -1,16 +1,12 @@
-use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    Json,
-};
+use crate::state::{ApiError, AppState, PeerIp};
+use axum::{extract::State, http::HeaderMap, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-use crate::AppState;
-
+#[cfg(test)]
 const DEFAULT_UPDATE_REPO: &str = "Terry-Blossom/Notelet-Server";
 const WINDOWS_ASSET: &str = "Notelet-Server_windows_x64.exe";
 const CACHE_TTL: Duration = Duration::from_secs(3600);
@@ -58,10 +54,27 @@ pub struct UpdateService {
     api_base: String,
     repo: String,
     enabled: bool,
+    github_token: Option<String>,
     cache: Mutex<Option<CachedLatest>>,
 }
 
 impl UpdateService {
+    pub fn from_config(enabled: bool, repo: String, github_token: Option<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            api_base: "https://api.github.com".to_string(),
+            repo,
+            enabled,
+            github_token,
+            cache: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
     pub fn from_env() -> Self {
         let enabled = std::env::var("NOTELET_SERVER_UPDATE_CHECK")
             .ok()
@@ -72,17 +85,11 @@ impl UpdateService {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string());
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            client,
-            api_base: "https://api.github.com".to_string(),
-            repo,
-            enabled,
-            cache: Mutex::new(None),
-        }
+        let github_token = std::env::var("NOTELET_SERVER_GITHUB_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self::from_config(enabled, repo, github_token)
     }
 
     #[cfg(test)]
@@ -96,6 +103,7 @@ impl UpdateService {
             api_base,
             repo,
             enabled,
+            github_token: None,
             cache: Mutex::new(None),
         }
     }
@@ -162,7 +170,7 @@ impl UpdateService {
                 "user-agent",
                 concat!("Notelet-Server/", env!("CARGO_PKG_VERSION")),
             );
-        if let Ok(token) = std::env::var("NOTELET_SERVER_GITHUB_TOKEN") {
+        if let Some(token) = self.github_token.as_deref() {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
                 req = req.header("authorization", format!("Bearer {trimmed}"));
@@ -203,9 +211,10 @@ impl UpdateService {
 
 pub async fn update_check(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.check_auth(&headers)?;
+) -> Result<Json<Value>, ApiError> {
+    state.check_auth(&headers, &peer_ip)?;
     let result = state.update.check().await;
     Ok(Json(serde_json::to_value(result).unwrap_or(json!({}))))
 }
